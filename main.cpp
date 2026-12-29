@@ -10,6 +10,7 @@
 #include <algorithm>
 using std::min; using std::max;
 #include <gdiplus.h>
+#include "mouse.h"
 #include <string>
 #include <vector>
 #include <cmath>
@@ -27,7 +28,7 @@ struct Screen { std::wstring dev; RECT rc{}; bool on = true; int val = 60; HWND 
     WORD base[3][256]{}; bool haveBase = false, noGamma = false; int gam = 100, lowest = 0; ULONGLONG gamT = 0; };
 static std::vector<Screen> S;
 static HINSTANCE hI; static HWND hMain; static HICON icoBig, icoSmall;
-static bool power = true, optTray = false, optBright = true, optCloseTray = false, optTaskbar = true, optKeys = false, optAuto = false, optSmooth = true;
+static bool power = true, optTray = false, optBright = true, optCloseTray = false, optTaskbar = true, optKeys = false, optAuto = false, optSmooth = true, optMouse = false;
 static int tab = 0, drag = -2, editIdx = -2, sel = 0; static std::wstring editBuf;
 static int hotId = -1; static float Z = 1; static UINT msgTaskbar, msgShow; static bool tracking = false;
 static std::wstring ini;
@@ -51,7 +52,7 @@ static void savePos() {
 }
 static void save() {
     wr(L"app", L"power", power); wr(L"app", L"tray", optTray); wr(L"app", L"bright", optBright);
-    wr(L"app", L"closetray", optCloseTray); wr(L"app", L"taskbar", optTaskbar); wr(L"app", L"keys", optKeys); wr(L"app", L"smooth", optSmooth);
+    wr(L"app", L"closetray", optCloseTray); wr(L"app", L"taskbar", optTaskbar); wr(L"app", L"keys", optKeys); wr(L"app", L"smooth", optSmooth); wr(L"app", L"mouse", optMouse);
     for (auto& s : S) { wr(s.dev.c_str(), L"on", s.on); wr(s.dev.c_str(), L"val", s.val); }
 }
 static const wchar_t* RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -233,15 +234,94 @@ static BOOL CALLBACK monCb(HMONITOR m, HDC, LPRECT, LPARAM p) {
     s.on = rd(s.dev.c_str(), L"on", 1); s.val = std::clamp(rd(s.dev.c_str(), L"val", 60), MINB, 100);
     ((std::vector<Screen>*)p)->push_back(s); return TRUE;
 }
+static void calEnd(bool); static bool mouseUpdate(); static bool calOpen();
 static void enumScreens() {
+    if (calOpen()) calEnd(false);
     if (!S.empty()) save();
     gamOff();
     for (auto& s : S) DestroyWindow(s.ov);
     S.clear(); EnumDisplayMonitors(nullptr, nullptr, monCb, (LPARAM)&S);
+#ifdef FAKE_SPLIT      // test: one big screen counts as two, the lower one is narrower and further right
+    S.resize(1); S.push_back(S[0]); S[0].rc = {0,0,1280,720}; S[1].rc = {300,720,1280,1440}; S[1].dev += L"b";
+#endif
     std::sort(S.begin(), S.end(), [](const Screen& a, const Screen& b) {
         return a.dev.size() != b.dev.size() ? a.dev.size() < b.dev.size() : a.dev < b.dev; });
     fxUpdate(); for (auto& s : S) { s.ov = makeOverlay(s.rc); applyOne(s); }
-    sel = 0; editIdx = drag = -2;
+    sel = 0; editIdx = drag = -2; mouseUpdate();
+}
+
+// ---------- mouse between two screens ----------
+// The hook has its own thread: Windows waits for it on every mouse move, and the main thread is sometimes busy.
+static SRWLOCK mapLock = SRWLOCK_INIT; static MouseMap mapNow; static HANDLE hookThread; static DWORD hookId;
+static LRESULT CALLBACK mouseHook(int n, WPARAM w, LPARAM l) {
+    static bool busy = false; auto* e = (MSLLHOOKSTRUCT*)l;
+    if (n == HC_ACTION && w == WM_MOUSEMOVE && !busy && !(e->flags & LLMHF_INJECTED)) {
+        AcquireSRWLockShared(&mapLock); MouseMap m = mapNow; ReleaseSRWLockShared(&mapLock); POINT c, o;
+        if (GetCursorPos(&c) && mouseMap(m,c,e->pt,o)) {
+            RECT k; GetClipCursor(&k); int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            if (k.left <= vx && k.top <= vy && k.right >= vx+GetSystemMetrics(SM_CXVIRTUALSCREEN) && k.bottom >= vy+GetSystemMetrics(SM_CYVIRTUALSCREEN)) {   // otherwise a game holds the mouse
+                busy = true; SetCursorPos(o.x,o.y); POINT q;
+                if (GetCursorPos(&q) && (q.x != o.x || q.y != o.y)) SetCursorPos(o.x,o.y);   // the first try can miss between screens with different scaling
+                busy = false; return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr,n,w,l);
+}
+static DWORD WINAPI hookMain(void* ev) {
+    MSG m; PeekMessageW(&m,nullptr,WM_USER,WM_USER,PM_NOREMOVE); SetEvent((HANDLE)ev); SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_TIME_CRITICAL);
+    HHOOK h = SetWindowsHookExW(WH_MOUSE_LL,mouseHook,hI,0); if (!h) logLine("mouse: hook refused");
+    while (GetMessageW(&m,nullptr,0,0) > 0) {} if (h) UnhookWindowsHookEx(h); return 0;
+}
+static std::wstring monId(const std::wstring& dev) { DISPLAY_DEVICEW d{}; d.cb = sizeof d; std::wstring n = EnumDisplayDevicesW(dev.c_str(),0,&d,0) && d.DeviceID[0] ? d.DeviceID : dev; for (auto& c : n) if (c == L'[' || c == L']') c = L'_'; return n; }
+static bool pairUp(int& a, int& b, bool& vert, std::wstring& sec) {      // a = upper or left screen
+    if (S.size() != 2) return false; bool sw; if (!mouseOrder(S[0].rc,S[1].rc,vert,sw)) return false;
+    a = sw; b = !sw; sec = (vert ? L"mouse v " : L"mouse h ") + monId(S[a].dev) + L" " + monId(S[b].dev); return true;
+}
+static HWND calWin[2]; static bool calOpen() { return calWin[0]; }
+static bool mouseUpdate() {      // false: these two screens have not been measured yet
+    int a, b; std::wstring sec; MouseMap m; bool have = false;
+    if (pairUp(a,b,m.vert,sec)) { int k = rd(sec.c_str(),L"k",0); if (k > 0) { have = true; m.k = k/100000.0; m.a0 = (rd(sec.c_str(),L"a0",0)-1000000)/100000.0; m.A = S[a].rc; m.B = S[b].rc; } }
+    m.ok = have && optMouse && !calWin[0]; AcquireSRWLockExclusive(&mapLock); mapNow = m; ReleaseSRWLockExclusive(&mapLock);
+    if (m.ok && !hookThread) { HANDLE e = CreateEventW(nullptr,TRUE,FALSE,nullptr); hookThread = CreateThread(nullptr,0,hookMain,e,0,&hookId); if (hookThread) WaitForSingleObject(e,2000); CloseHandle(e); }
+    if (!m.ok && hookThread) { PostThreadMessageW(hookId,WM_QUIT,0,0); WaitForSingleObject(hookThread,2000); CloseHandle(hookThread); hookThread = nullptr; }
+    return have;
+}
+// measuring: a line on one screen, the user clicks on the other screen where that line would go on
+static int calStep, calMark, calPos; static double calP[2];
+static int mmWide(const Screen& s, bool vert) { HDC d = CreateDCW(L"DISPLAY",s.dev.c_str(),nullptr,nullptr); if (!d) return 0; int v = GetDeviceCaps(d,vert ? HORZSIZE : VERTSIZE); DeleteDC(d); return v; }
+static void calEnd(bool ok) {
+    int a, b; bool vert; std::wstring sec; double a0, k;
+    if (ok && pairUp(a,b,vert,sec) && mouseFit(calMark == b,calP[0],calP[1],a0,k)) { wr(sec.c_str(),L"k",(int)std::lround(k*100000)); wr(sec.c_str(),L"a0",(int)std::lround(a0*100000)+1000000); }
+    HWND w[2] = {calWin[0],calWin[1]}; calWin[0] = calWin[1] = nullptr; for (HWND x : w) if (x) DestroyWindow(x);
+    if (!mouseUpdate()) optMouse = false;
+    wr(L"app",L"mouse",optMouse); if (hMain) { InvalidateRect(hMain,nullptr,FALSE); if (w[0] && IsWindowVisible(hMain)) SetForegroundWindow(hMain); }
+}
+static void calPaint(HWND h, HDC dc);
+static LRESULT CALLBACK calProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    int i = h == calWin[1]; bool mark = i == calMark; int a, b; bool vert = true; std::wstring sec;
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h,&ps); calPaint(h,dc); EndPaint(h,&ps); return 0; }
+    case WM_MOUSEMOVE: if (!mark && pairUp(a,b,vert,sec)) { int p = vert ? GET_X_LPARAM(l) : GET_Y_LPARAM(l); if (p != calPos) { int q = calPos; calPos = p; RECT r; GetClientRect(h,&r);
+        for (int z : {q,p}) { RECT s = vert ? RECT{z-6,0,z+6,r.bottom} : RECT{0,z-6,r.right,z+6}; InvalidateRect(h,&s,FALSE); } } } return 0;
+    case WM_LBUTTONDOWN: if (!mark && pairUp(a,b,vert,sec)) { RECT r; GetClientRect(h,&r); calP[calStep] = vert ? (GET_X_LPARAM(l)+0.5)/r.right : (GET_Y_LPARAM(l)+0.5)/r.bottom;
+        if (calStep == 1 && calP[1]-calP[0] < 0.05) calStep = 0;       // clicked in the wrong place: start again
+        else if (++calStep == 2) { calEnd(true); return 0; }
+        for (HWND x : calWin) InvalidateRect(x,nullptr,FALSE); } return 0;
+    case WM_RBUTTONUP: calEnd(false); return 0;
+    case WM_KEYDOWN: if (w == VK_ESCAPE) calEnd(false); return 0;
+    case WM_CLOSE: calEnd(false); return 0;
+    }
+    return DefWindowProcW(h,m,w,l);
+}
+static void calStart() {
+    int a, b; bool vert; std::wstring sec; if (calWin[0] || !pairUp(a,b,vert,sec)) return;
+    int ma = mmWide(S[a],vert), mb = mmWide(S[b],vert); calMark = ma > 0 && mb > 0 && ma < mb ? a : b;      // line on the smaller screen, so that it always has a counterpart
+    calStep = 0; calPos = -100; HWND t[2];
+    for (int i = 0; i < 2; i++) { RECT r = S[i].rc; t[i] = CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,L"D1MM3R.Cal",APP,WS_POPUP,r.left,r.top,r.right-r.left,r.bottom-r.top,nullptr,nullptr,hI,nullptr); }
+    calWin[0] = t[0]; calWin[1] = t[1]; mouseUpdate();
+    for (HWND x : calWin) ShowWindow(x,SW_SHOW); SetForegroundWindow(calWin[1-calMark]); SetFocus(calWin[1-calMark]);
 }
 
 // ---------- tray ----------
@@ -316,14 +396,16 @@ static Opt opts[] = {
     { L"Dieses Fenster hell lassen", nullptr, &optBright },
     { L"X schließt nur in den Infobereich", nullptr, &optCloseTray },
     { L"In der Taskleiste zeigen", nullptr, &optTaskbar },
+    { L"Maus kommt an derselben Stelle raus", nullptr, &optMouse },
     { L"Tastenkürzel", L"Strg+Alt+Bild auf/ab: heller, dunkler\nStrg+Alt+Ende: an, aus", &optKeys } };
-static float optY(int i) { return 96.f + i*32.f; }
-// hit ids: 1 min, 2 close, 10/11 tabs, 20 power, 30+i checkbox, 50+i fader, 70+i value, 90+i option
+static float optY(int i) { return 96.f + i*28.f; }
+// hit ids: 1 min, 2 close, 10/11 tabs, 20 power, 30+i checkbox, 50+i fader, 70+i value, 90+i option, 110 measure
 static int hit(float x, float y) {
     float w = W();
     if (y < 40) return x >= w-44 ? 2 : x >= w-88 ? 1 : 0;
     if (y >= 46 && y < 78) { if (x >= 20 && x < 130) return 10; if (x >= 130 && x < 230) return 11; }
-    if (tab == 1) { for (int i = 0; i < 7; i++) if (y >= optY(i)-7 && y < optY(i)+25 && x >= 16 && x < w-16) return 90+i; return 0; }
+    if (tab == 1) { if (S.size() == 2 && y >= optY(6)-5 && y < optY(6)+23 && x >= w-120 && x < w-16) return 110;
+        for (int i = 0; i < 8; i++) if (y >= optY(i)-5 && y < optY(i)+23 && x >= 16 && x < w-16) return 90+i; return 0; }
     for (int i = 0; i < cols(); i++) { float X = colX(i); if (x < X || x >= X+94) continue;
         if (y >= 90 && y < 118) return 30+i; if (y >= 118 && y < 296) return 50+i; if (y >= 304 && y < 336) return 70+i; }
     float px = colX(cols())+6, pw = w-20-px, cx = px+pw/2, cy = 156;
@@ -341,8 +423,9 @@ static void paint(Graphics& g) {
         if (tab == i) { Pen p(CYAN,2); g.DrawLine(&p,tx[i]+3,76.f,tx[i]+tw[i]-6,76.f); } }
     { Pen p(LINE,1); g.DrawLine(&p,20.f,77.5f,w-20,77.5f); }
     if (tab == 1) {
-        for (int i = 0; i < 7; i++) { check(g,20,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei abdunkeln (geht hier nicht)" : opts[i].t,48,optY(i)-4,w-60,26,14,TXT);
+        for (int i = 0; i < 8; i++) { check(g,20,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei abdunkeln (geht hier nicht)" : opts[i].v == &optMouse && S.size() != 2 ? L"Maus passend (nur bei 2 Bildschirmen)" : opts[i].t,48,optY(i)-4,w-60,26,14,TXT);
             if (opts[i].sub) text(g,opts[i].sub,48,optY(i)+23,w-56,40,12,DIM,0,false,true); }
+        if (S.size() == 2) text(g,L"Einmessen",w-120,optY(6)-4,100,26,14,hotId == 110 ? TXT : CYAN,2);
         return;
     }
     for (int i = 0; i < cols(); i++) {
@@ -365,7 +448,19 @@ static void paint(Graphics& g) {
     text(g,power ? L"An" : L"Aus",px,202,pw,24,15,power ? TXT : DIM,1,true);
     bool any = fxOn(), ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { any = true; DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
     if (any) text(g,ok ? L"Screenshots und Videos\nbleiben hell" : L"Screenshots werden dunkel:\ndieses Windows ist zu alt",px-6,250,pw+12,40,12.5f,ok ? CYAN : Color(255,255,150,90),1,false,true);
-    text(g,std::wstring(L"1.3  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe"),px-6,326,pw+12,20,11.5f,DIM,1);
+    text(g,std::wstring(L"1.4  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe"),px-6,326,pw+12,20,11.5f,DIM,1);
+}
+
+static void calPaint(HWND h, HDC dc) {
+    RECT r; GetClientRect(h,&r); int a, b; bool vert = true; std::wstring sec; pairUp(a,b,vert,sec); bool mark = (h == calWin[1]) == (calMark == 1);
+    HDC md = CreateCompatibleDC(dc); HBITMAP bm = CreateCompatibleBitmap(dc,r.right,r.bottom); HGDIOBJ o = SelectObject(md,bm); RECT cl; GetClipBox(dc,&cl); IntersectClipRect(md,cl.left,cl.top,cl.right,cl.bottom);
+    { Graphics g(md); g.SetTextRenderingHint(TextRenderingHintAntiAlias); SolidBrush bg(BG); g.FillRectangle(&bg,-1,-1,(int)r.right+2,(int)r.bottom+2);
+      float z = GetDpiForWindow(h)/96.f, w = (float)r.right, H = (float)r.bottom; int len = vert ? r.right : r.bottom; float p = mark ? len*(calStep ? 0.75f : 0.25f) : calPos+0.5f;
+      SolidBrush c(CYAN); float t = std::max(2.f,2*z); if (vert) g.FillRectangle(&c,p-t/2,0.f,t,H); else g.FillRectangle(&c,0.f,p-t/2,w,t);
+      if (!mark) { text(g,L"Linie " + std::to_wstring(calStep+1) + L" von 2",0,H/2-70*z,w,40*z,26*z,TXT,1,true);
+        text(g,vert ? L"Schieb die Linie hier genau über die auf dem anderen Bildschirm und klick." : L"Schieb die Linie hier genau auf die Höhe der anderen und klick.",0,H/2-20*z,w,30*z,17*z,TXT,1);
+        text(g,L"Esc oder Rechtsklick: abbrechen",0,H/2+16*z,w,26*z,14*z,DIM,1); } }
+    BitBlt(dc,cl.left,cl.top,cl.right-cl.left,cl.bottom-cl.top,md,cl.left,cl.top,SRCCOPY); SelectObject(md,o); DeleteObject(bm); DeleteDC(md);
 }
 
 // ---------- main window ----------
@@ -419,8 +514,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (n >= 30 && n < 50) { int c = colOf(n-30); if (c >= 0) { S[c].on = !S[c].on; applyAll(); } }
         else if (n >= 50 && n < 70) { sel = drag = colOf(n-50); SetCapture(h); setVal(drag,vOf(my)); }
         else if (n >= 70 && n < 90) { commit(); sel = editIdx = colOf(n-70); editBuf.clear(); InvalidateRect(h,nullptr,FALSE); }
+        else if (n == 110) { optMouse = true; calStart(); }
         else if (n >= 90) { bool* v = opts[n-90].v; *v = !*v; if (v == &optSmooth) { if (*v) { if (fxState < 0) fxState = 0; for (auto& s : S) s.noGamma = false; } applyAll(); }
-            if (v == &optAuto) { autoSet(*v); optAuto = autoGet(); } if (v == &optKeys) keys(); if (v == &optTaskbar) taskbarStyle(true);
+            if (v == &optAuto) { autoSet(*v); optAuto = autoGet(); } if (v == &optKeys) keys(); if (v == &optMouse) { if (S.size() != 2) *v = false; if (!mouseUpdate() && *v) calStart(); } if (v == &optTaskbar) taskbarStyle(true);
             if (v == &optBright) { if (!*v) SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); raise(); }
             save(); InvalidateRect(h,nullptr,FALSE); }
         return 0; }
@@ -452,7 +548,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DPICHANGED: { Z = LOWORD(w)/96.f; RECT* r = (RECT*)l; SetWindowPos(h,nullptr,r->left,r->top,(int)std::lround(W()*Z),(int)std::lround(H()*Z),SWP_NOZORDER|SWP_NOACTIVATE); InvalidateRect(h,nullptr,FALSE); return 0; }
     case WM_CLOSE: if (optCloseTray) ShowWindow(h,SW_HIDE); else DestroyWindow(h); return 0;
     case WM_ENDSESSION: if (w) { save(); savePos(); gamOff(); } return 0;
-    case WM_DESTROY: save(); savePos(); tray(NIM_DELETE); for (auto& s : S) DestroyWindow(s.ov); gamOff(); fxApply(100); if (fxState == 1) magDone(); PostQuitMessage(0); return 0;
+    case WM_DESTROY: if (calWin[0]) calEnd(false); save(); optMouse = false; mouseUpdate(); savePos(); tray(NIM_DELETE); for (auto& s : S) DestroyWindow(s.ov); gamOff(); fxApply(100); if (fxState == 1) magDone(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h,m,w,l);
 }
@@ -472,14 +568,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         }
         if (!other[0]) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(HWND_BROADCAST,msgShow,0,0); return 0; }
     }
-    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.3"); SetUnhandledExceptionFilter(onCrash);
-    power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
+    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.4"); SetUnhandledExceptionFilter(onCrash);
+    power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optMouse = rd(L"app",L"mouse",0); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
     ULONG_PTR gt; GdiplusStartupInput gi; GdiplusStartup(&gt,&gi,nullptr);
     icoBig = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);
     icoSmall = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
     WNDCLASSEXW wc{}; wc.cbSize = sizeof wc; wc.hInstance = inst; wc.lpfnWndProc = ovProc; wc.lpszClassName = L"D1MM3R.Overlay"; wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH); RegisterClassExW(&wc);
     wc.lpfnWndProc = proc; wc.lpszClassName = L"D1MM3R.Main"; wc.style = CS_DBLCLKS|CS_DROPSHADOW; wc.hbrBackground = nullptr; wc.hIcon = icoBig; wc.hIconSm = icoSmall; wc.hCursor = LoadCursorW(nullptr,IDC_ARROW); RegisterClassExW(&wc);
     wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"D1MM3R.Probe"; wc.style = 0; wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH); RegisterClassExW(&wc);
+    wc.lpfnWndProc = calProc; wc.lpszClassName = L"D1MM3R.Cal"; wc.hbrBackground = nullptr; RegisterClassExW(&wc);
     enumScreens();
     int x = rd(L"app",L"x",-99999), y = rd(L"app",L"y",-99999);
     if (x == -99999) { RECT wa; SystemParametersInfoW(SPI_GETWORKAREA,0,&wa,0); x = (wa.left+wa.right)/2-200; y = (wa.top+wa.bottom)/2-200; }

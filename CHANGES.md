@@ -1,5 +1,8 @@
 # Changes
 
+## 1.4
+- New option: the mouse comes out at the same place when it changes between two screens of different real size, measured once with two clicks
+
 ## 1.3
 - "Keep this window bright" works with graphics-card dimming too and keeps its tick
 
