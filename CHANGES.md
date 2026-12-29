@@ -1,5 +1,8 @@
 # Changes
 
+## 1.3
+- "Keep this window bright" works with graphics-card dimming too and keeps its tick
+
 ## 1.2
 - Dims in the graphics card first, so menus no longer flash
 - The overlay follows new windows much faster

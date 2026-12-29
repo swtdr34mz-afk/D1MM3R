@@ -341,7 +341,7 @@ static void paint(Graphics& g) {
         if (tab == i) { Pen p(CYAN,2); g.DrawLine(&p,tx[i]+3,76.f,tx[i]+tw[i]-6,76.f); } }
     { Pen p(LINE,1); g.DrawLine(&p,20.f,77.5f,w-20,77.5f); }
     if (tab == 1) {
-        for (int i = 0; i < 7; i++) { bool na = opts[i].v == &optBright && fxOn(); check(g,20,optY(i),*opts[i].v && !na,hotId == 90+i && !na); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei abdunkeln (geht hier nicht)" : opts[i].t,48,optY(i)-4,w-60,26,14,na ? DIM : TXT);
+        for (int i = 0; i < 7; i++) { check(g,20,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei abdunkeln (geht hier nicht)" : opts[i].t,48,optY(i)-4,w-60,26,14,TXT);
             if (opts[i].sub) text(g,opts[i].sub,48,optY(i)+23,w-56,40,12,DIM,0,false,true); }
         return;
     }
@@ -365,7 +365,7 @@ static void paint(Graphics& g) {
     text(g,power ? L"An" : L"Aus",px,202,pw,24,15,power ? TXT : DIM,1,true);
     bool any = fxOn(), ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { any = true; DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
     if (any) text(g,ok ? L"Screenshots und Videos\nbleiben hell" : L"Screenshots werden dunkel:\ndieses Windows ist zu alt",px-6,250,pw+12,40,12.5f,ok ? CYAN : Color(255,255,150,90),1,false,true);
-    text(g,std::wstring(L"1.2  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe"),px-6,326,pw+12,20,11.5f,DIM,1);
+    text(g,std::wstring(L"1.3  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe"),px-6,326,pw+12,20,11.5f,DIM,1);
 }
 
 // ---------- main window ----------
@@ -381,6 +381,14 @@ static void keepOnScreen() {
     SetWindowPos(hMain,nullptr,x,y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
 }
 static void setPower(bool p) { power = p; applyAll(); }
+// the graphics card (or the Windows effect) darkens our window too: draw it brighter by the same amount, as far as white allows
+static int selfDim() {
+    if (!optBright) return 100;
+    if (fxState == 1 && fxNow < 100) return fxNow;
+    MONITORINFOEXW mi; mi.cbSize = sizeof mi; if (!GetMonitorInfoW(MonitorFromWindow(hMain,MONITOR_DEFAULTTONEAREST),&mi)) return 100;
+    for (auto& s : S) if (s.dev == mi.szDevice) return s.gam;
+    return 100;
+}
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == msgTaskbar && msgTaskbar) { tray(NIM_ADD); return 0; }
     if (m == msgShow && msgShow) { openMain(); return 0; }
@@ -388,8 +396,11 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h,&ps); RECT r; GetClientRect(h,&r);
-        HDC md = CreateCompatibleDC(dc); HBITMAP b = CreateCompatibleBitmap(dc,r.right,r.bottom); HGDIOBJ o = SelectObject(md,b);
+        HDC md = CreateCompatibleDC(dc); BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = r.right; bi.bmiHeader.biHeight = -r.bottom; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        void* px = nullptr; HBITMAP b = CreateDIBSection(dc,&bi,DIB_RGB_COLORS,&px,nullptr,0); if (!b) { EndPaint(h,&ps); DeleteDC(md); return 0; } HGDIOBJ o = SelectObject(md,b);
         { Graphics g(md); g.ScaleTransform(Z,Z); paint(g); }
+        if (int k = selfDim(); k < 100) { GdiFlush(); BYTE t[256]; for (int i = 0; i < 256; i++) t[i] = (BYTE)std::min(255,i*100/k);
+            BYTE* p = (BYTE*)px; for (size_t i = 0, n = (size_t)r.right*r.bottom*4; i < n; i++) p[i] = t[p[i]]; }
         BitBlt(dc,0,0,r.right,r.bottom,md,0,0,SRCCOPY); SelectObject(md,o); DeleteObject(b); DeleteDC(md); EndPaint(h,&ps); return 0; }
     case WM_NCHITTEST: { POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(h,&p); return (p.y/Z < 40 && !hit(p.x/Z,p.y/Z)) ? HTCAPTION : HTCLIENT; }
     case WM_MOUSEMOVE: {
@@ -408,7 +419,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (n >= 30 && n < 50) { int c = colOf(n-30); if (c >= 0) { S[c].on = !S[c].on; applyAll(); } }
         else if (n >= 50 && n < 70) { sel = drag = colOf(n-50); SetCapture(h); setVal(drag,vOf(my)); }
         else if (n >= 70 && n < 90) { commit(); sel = editIdx = colOf(n-70); editBuf.clear(); InvalidateRect(h,nullptr,FALSE); }
-        else if (n >= 90) { bool* v = opts[n-90].v; if (v == &optBright && fxOn()) return 0; *v = !*v; if (v == &optSmooth) { if (*v) { if (fxState < 0) fxState = 0; for (auto& s : S) s.noGamma = false; } applyAll(); }
+        else if (n >= 90) { bool* v = opts[n-90].v; *v = !*v; if (v == &optSmooth) { if (*v) { if (fxState < 0) fxState = 0; for (auto& s : S) s.noGamma = false; } applyAll(); }
             if (v == &optAuto) { autoSet(*v); optAuto = autoGet(); } if (v == &optKeys) keys(); if (v == &optTaskbar) taskbarStyle(true);
             if (v == &optBright) { if (!*v) SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); raise(); }
             save(); InvalidateRect(h,nullptr,FALSE); }
@@ -435,7 +446,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
             if (!top) SetWindowPos(h,f,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); raise(); }
         return 0;
-    case WM_EXITSIZEMOVE: savePos(); return 0;
+    case WM_EXITSIZEMOVE: savePos(); InvalidateRect(h,nullptr,FALSE); return 0;
     case WM_TIMER: if (w == 1) { gamKeep(); fxKeep(); checkZ(); } else if (w == 4) { checkZ(); if (--burst <= 0) KillTimer(h,4); } else if (w == 2) { KillTimer(h,2); save(); } else if (w == 3) { KillTimer(h,3); enumScreens(); resize(true); keepOnScreen(); applyAll(); } return 0;
     case WM_DISPLAYCHANGE: SetTimer(h,3,600,nullptr); return 0;
     case WM_DPICHANGED: { Z = LOWORD(w)/96.f; RECT* r = (RECT*)l; SetWindowPos(h,nullptr,r->left,r->top,(int)std::lround(W()*Z),(int)std::lround(H()*Z),SWP_NOZORDER|SWP_NOACTIVATE); InvalidateRect(h,nullptr,FALSE); return 0; }
@@ -461,7 +472,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         }
         if (!other[0]) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(HWND_BROADCAST,msgShow,0,0); return 0; }
     }
-    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.2"); SetUnhandledExceptionFilter(onCrash);
+    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.3"); SetUnhandledExceptionFilter(onCrash);
     power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
     ULONG_PTR gt; GdiplusStartupInput gi; GdiplusStartup(&gt,&gi,nullptr);
     icoBig = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);
