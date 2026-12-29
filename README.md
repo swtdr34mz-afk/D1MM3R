@@ -12,6 +12,10 @@ One fader per screen, on/off button, tray menu, optional hotkeys. A single porta
 
 The method in use is shown at the bottom right of the window.
 
+## Mouse between two screens
+
+Windows treats two 4K screens as equally wide even if one is much smaller, so the mouse jumps sideways when it changes screens. Tick "Maus kommt an derselben Stelle raus" and click where the two lines meet: from then on it comes out exactly where it left. Pauses by itself while a game holds the mouse.
+
 ## Build
 
 On Linux with MinGW-w64: `bash build.sh`
