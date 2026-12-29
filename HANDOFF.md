@@ -1,6 +1,6 @@
 # HANDOFF
 
-**Stand (29.12.2026):** 1.3 ist gebaut und ausgeliefert. Auf dem Ziel-PC (RTX 4070 Ti, 4K) ist das Aufblitzen der Menüs seit 1.2 weg (bestätigt).
+**Stand (29.12.2026):** 1.3 ist gebaut und ausgeliefert. Auf dem Ziel-PC (RTX 4070 Ti, 4K) ist das Aufblitzen der Menüs seit 1.2 weg, 1.3 läuft dort (beides bestätigt).
 
 **Offen**
 - OBS-Aufnahme mit 1.2/1.3 noch nicht bestätigt.
