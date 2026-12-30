@@ -1,6 +1,6 @@
 # HANDOFF
 
-**Stand (30.12.2026):** 1.4 ist gebaut: Maus kommt beim Wechsel zwischen zwei Bildschirmen an derselben Stelle raus (`mouse.h`, Hook in `main.cpp`). In Wine geprüft, auf dem Ziel-PC noch nicht bestätigt.
+**Stand (30.12.2026):** 1.5 ist gebaut und ausgeliefert: kompaktes Fenster (Schalter oben neben den Reitern) plus die Maus-Funktion aus 1.4 (`mouse.h`, Hook in `main.cpp`). 1.3 lief auf dem Ziel-PC (RTX 4070 Ti, zwei Bildschirme) mit „Grafikkarte“, Aufblitzen der Menüs weg.
 
 **Offen**
 - Maus-Wechsel auf echtem Windows bestätigen (zwei 4K-Bildschirme übereinander, unterschiedliche Skalierung).

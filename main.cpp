@@ -36,10 +36,12 @@ static std::wstring ini;
 
 static bool hasAll() { return S.size() > 1; }
 static int cols() { return (int)S.size() + (hasAll() ? 1 : 0); }
-static float W() { return 24.f + cols()*104.f + 196.f; }
-static float H() { return 372.f; }
+static const float TOP = 32;             // height of the title bar
+static float W() { return std::max(272.f, 20.f + cols()*84.f); }
+static float H() { return 272.f; }
+static float colW() { return (W()-28-(cols()-1)*8)/cols(); }
 static int colOf(int i) { return hasAll() ? i-1 : i; }
-static float colX(int i) { return 20.f + i*104.f; }
+static float colX(int i) { return 14.f + i*(colW()+8); }
 static int allVal() { int s = 0; for (auto& a : S) s += a.val; return S.empty() ? 100 : (int)std::lround((double)s/S.size()); }
 static int getVal(int c) { return c < 0 ? allVal() : S[c].val; }
 
@@ -368,7 +370,7 @@ static void menu() {
 
 // ---------- drawing ----------
 static const Color BG(255,13,15,18), PANEL(255,21,24,29), LINE(255,42,48,56), TXT(255,222,228,233), DIM(255,132,143,153), CYAN(255,38,214,232);
-static const float FT = 128, FB = 282;   // fader travel
+static const float FT = 104, FB = 212;   // fader travel
 static float yOf(int v) { return FB - (v-MINB)*(FB-FT)/(100-MINB); }
 static int vOf(float y) { return (int)std::lround(MINB + (FB-y)*(100-MINB)/(FB-FT)); }
 static void rr(GraphicsPath& p, float x, float y, float w, float h, float r) {
@@ -396,59 +398,56 @@ static Opt opts[] = {
     { L"Dieses Fenster hell lassen", nullptr, &optBright },
     { L"X schließt nur in den Infobereich", nullptr, &optCloseTray },
     { L"In der Taskleiste zeigen", nullptr, &optTaskbar },
-    { L"Maus kommt an derselben Stelle raus", nullptr, &optMouse },
-    { L"Tastenkürzel", L"Strg+Alt+Bild auf/ab: heller, dunkler\nStrg+Alt+Ende: an, aus", &optKeys } };
-static float optY(int i) { return 96.f + i*28.f; }
+    { L"Maus an derselben Stelle", nullptr, &optMouse },
+    { L"Tastenkürzel", L"Strg+Alt+Bild auf/ab, Strg+Alt+Ende", &optKeys } };
+static float optY(int i) { return 68.f + i*22.f; }
+static float swX() { return W()-14-44; }
 // hit ids: 1 min, 2 close, 10/11 tabs, 20 power, 30+i checkbox, 50+i fader, 70+i value, 90+i option, 110 measure
 static int hit(float x, float y) {
-    float w = W();
-    if (y < 40) return x >= w-44 ? 2 : x >= w-88 ? 1 : 0;
-    if (y >= 46 && y < 78) { if (x >= 20 && x < 130) return 10; if (x >= 130 && x < 230) return 11; }
-    if (tab == 1) { if (S.size() == 2 && y >= optY(6)-5 && y < optY(6)+23 && x >= w-120 && x < w-16) return 110;
-        for (int i = 0; i < 8; i++) if (y >= optY(i)-5 && y < optY(i)+23 && x >= 16 && x < w-16) return 90+i; return 0; }
-    for (int i = 0; i < cols(); i++) { float X = colX(i); if (x < X || x >= X+94) continue;
-        if (y >= 90 && y < 118) return 30+i; if (y >= 118 && y < 296) return 50+i; if (y >= 304 && y < 336) return 70+i; }
-    float px = colX(cols())+6, pw = w-20-px, cx = px+pw/2, cy = 156;
-    if ((x-cx)*(x-cx)+(y-cy)*(y-cy) < 42*42) return 20;
+    float w = W(), cw = colW();
+    if (y < TOP) return x >= w-36 ? 2 : x >= w-72 ? 1 : 0;
+    if (y < 62) { if (x >= swX()-4) return 20; if (x >= 14 && x < 98) return 10; if (x >= 98 && x < 170) return 11; return 0; }
+    if (tab == 1) { if (S.size() == 2 && y >= optY(6)-2 && y < optY(6)+20 && x >= w-84) return 110;
+        for (int i = 0; i < 8; i++) if (y >= optY(i)-2 && y < optY(i)+20 && x >= 10 && x < w-10) return 90+i; return 0; }
+    for (int i = 0; i < cols(); i++) { float X = colX(i); if (x < X || x >= X+cw) continue;
+        if (y >= 68 && y < 92) return 30+i; if (y >= 92 && y < 224) return 50+i; if (y >= 226 && y < 254) return 70+i; }
     return 0;
 }
 static void paint(Graphics& g) {
     g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintAntiAlias); g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    float w = W(), h = H(); SolidBrush bg(BG); g.FillRectangle(&bg,-1.f,-1.f,w+2,h+2);
-    text(g,APP,20,4,160,36,15,TXT,0,true);
-    if (hotId == 1 || hotId == 2) { SolidBrush b(hotId == 2 ? Color(255,196,43,43) : LINE); g.FillRectangle(&b,hotId == 2 ? w-44 : w-88,0.f,44.f,40.f); }
-    { Pen p(TXT,1.3f); g.DrawLine(&p,w-71,20.f,w-61,20.f); g.DrawLine(&p,w-27,15.f,w-17,25.f); g.DrawLine(&p,w-17,15.f,w-27,25.f); }
-    const wchar_t* tn[2] = { L"Bildschirme", L"Optionen" }; float tx[2] = {20,130}, tw[2] = {90,72};
-    for (int i = 0; i < 2; i++) { text(g,tn[i],tx[i],46,tw[i]+10,28,14, tab == i ? TXT : hotId == 10+i ? TXT : DIM);
-        if (tab == i) { Pen p(CYAN,2); g.DrawLine(&p,tx[i]+3,76.f,tx[i]+tw[i]-6,76.f); } }
-    { Pen p(LINE,1); g.DrawLine(&p,20.f,77.5f,w-20,77.5f); }
+    float w = W(), h = H(), cw = colW(); SolidBrush bg(BG); g.FillRectangle(&bg,-1.f,-1.f,w+2,h+2);
+    text(g,APP,12,2,140,TOP-2,13,TXT,0,true);
+    if (hotId == 1 || hotId == 2) { SolidBrush b(hotId == 2 ? Color(255,196,43,43) : LINE); g.FillRectangle(&b,hotId == 2 ? w-36 : w-72,0.f,36.f,TOP-2); }
+    { Pen p(TXT,1.2f); float y = 15; g.DrawLine(&p,w-58,y,w-50,y); g.DrawLine(&p,w-22,y-4,w-14,y+4); g.DrawLine(&p,w-14,y-4,w-22,y+4); }
+    const wchar_t* tn[2] = { L"Bildschirme", L"Optionen" }; float tx[2] = {12,98}, tw[2] = {78,60};
+    for (int i = 0; i < 2; i++) { text(g,tn[i],tx[i],34,tw[i]+10,24,13, tab == i || hotId == 10+i ? TXT : DIM);
+        if (tab == i) { Pen p(CYAN,2); g.DrawLine(&p,tx[i]+3,60.f,tx[i]+tw[i]-3,60.f); } }
+    { Pen p(LINE,1); g.DrawLine(&p,14.f,61.5f,w-14,61.5f); }
+    { float x = swX(), y = 34, cx = x+22, cy = y+11.5f; box(g,x,y,44,22,6,power ? CYAN : PANEL,power ? CYAN : hotId == 20 ? DIM : LINE);      // on/off
+      Pen p(power ? BG : hotId == 20 ? TXT : DIM,2); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound); g.DrawArc(&p,cx-5.5f,cy-5.5f,11.f,11.f,-50,280); g.DrawLine(&p,cx,cy-7,cx,cy-1); }
     if (tab == 1) {
-        for (int i = 0; i < 8; i++) { check(g,20,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei abdunkeln (geht hier nicht)" : opts[i].v == &optMouse && S.size() != 2 ? L"Maus passend (nur bei 2 Bildschirmen)" : opts[i].t,48,optY(i)-4,w-60,26,14,TXT);
-            if (opts[i].sub) text(g,opts[i].sub,48,optY(i)+23,w-56,40,12,DIM,0,false,true); }
-        if (S.size() == 2) text(g,L"Einmessen",w-120,optY(6)-4,100,26,14,hotId == 110 ? TXT : CYAN,2);
+        for (int i = 0; i < 8; i++) { check(g,14,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei (geht hier nicht)" : opts[i].v == &optMouse && S.size() != 2 ? L"Maus passend (nur bei 2 Schirmen)" : opts[i].t,38,optY(i)-3,w-46,24,13,TXT);
+            if (opts[i].sub) text(g,opts[i].sub,38,optY(i)+16,w-46,16,11.5f,DIM); }
+        if (S.size() == 2) text(g,L"Einmessen",w-84,optY(6)-3,72,24,13,hotId == 110 ? TXT : CYAN,2);
+        bool ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
+        text(g,ok ? std::wstring(L"1.5  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
+             12,254,w-24,16,11,ok ? DIM : Color(255,255,150,90),2);
         return;
     }
     for (int i = 0; i < cols(); i++) {
-        int c = colOf(i); float X = colX(i), cx = X+47; bool on = c < 0 ? true : S[c].on, act = power && on; int v = getVal(c);
-        box(g,X,88,94,260,8,PANEL,LINE);
-        if (c < 0) text(g,L"Alle",X,90,94,28,14,TXT,1,true);
-        else { check(g,X+24,95,on,hotId == 30+i); text(g,std::to_wstring(c+1),X+50,90,30,28,14,TXT,0,true); }
-        { Pen t(LINE,1); for (int k = 0; k <= 9; k++) { float y = FB-k*(FB-FT)/9; float L = k%3 == 0 ? 12 : 7; g.DrawLine(&t,cx-15-L,y,cx-15,y); g.DrawLine(&t,cx+15,y,cx+15+L,y); } }
+        int c = colOf(i); float X = colX(i), cx = X+cw/2; bool on = c < 0 ? true : S[c].on, act = power && on; int v = getVal(c);
+        box(g,X,68,cw,192,7,PANEL,LINE);
+        if (c < 0) text(g,L"Alle",X,70,cw,24,13,TXT,1,true);
+        else { check(g,cx-20,73,on,hotId == 30+i); text(g,std::to_wstring(c+1),cx+3,70,30,24,13,TXT,0,true); }
+        { Pen t(LINE,1); for (int k = 0; k <= 9; k++) { float y = FB-k*(FB-FT)/9; float L = k%3 == 0 ? 11 : 6; g.DrawLine(&t,cx-14-L,y,cx-14,y); g.DrawLine(&t,cx+14,y,cx+14+L,y); } }
         float y = yOf(v);
         box(g,cx-3,FT-4,6,FB-FT+8,3,Color(255,8,9,11),LINE);
         if (FB+3-y > 6) { GraphicsPath p; rr(p,cx-2,y,4,FB+3-y,2); SolidBrush b(act ? CYAN : LINE); g.FillPath(&b,&p); }
-        { GraphicsPath p; rr(p,cx-19,y-10,38,20,4); LinearGradientBrush b(PointF(0,y-11),PointF(0,y+11),Color(255,84,93,103),Color(255,40,46,53)); g.FillPath(&b,&p);
-          Pen n((hotId == 50+i || drag == c) ? CYAN : Color(255,8,9,11),1); g.DrawPath(&n,&p); Pen m(act ? CYAN : DIM,2); g.DrawLine(&m,cx-13,y,cx+13,y); }
-        bool ed = editIdx == c; box(g,X+17,306,60,30,5,BG,ed ? CYAN : hotId == 70+i ? DIM : LINE);
-        text(g,ed ? editBuf + L"|" : std::to_wstring(v)+L" %",X+17,306,60,30,14,act ? TXT : DIM,1);
+        { GraphicsPath p; rr(p,cx-17,y-8,34,16,4); LinearGradientBrush b(PointF(0,y-9),PointF(0,y+9),Color(255,84,93,103),Color(255,40,46,53)); g.FillPath(&b,&p);
+          Pen n((hotId == 50+i || drag == c) ? CYAN : Color(255,8,9,11),1); g.DrawPath(&n,&p); Pen m(act ? CYAN : DIM,2); g.DrawLine(&m,cx-11,y,cx+11,y); }
+        bool ed = editIdx == c; box(g,cx-27,228,54,24,5,BG,ed ? CYAN : hotId == 70+i ? DIM : LINE);
+        text(g,ed ? editBuf + L"|" : std::to_wstring(v)+L" %",cx-27,228,54,24,13,act ? TXT : DIM,1);
     }
-    float px = colX(cols())+6, pw = w-20-px, cx = px+pw/2, cy = 156;
-    { SolidBrush b(PANEL); g.FillEllipse(&b,cx-38,cy-38,76.f,76.f); Pen r(power ? CYAN : hotId == 20 ? DIM : LINE,2); g.DrawEllipse(&r,cx-38,cy-38,76.f,76.f);
-      Pen p(power ? CYAN : DIM,4); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound); g.DrawArc(&p,cx-14,cy-13,28.f,28.f,-55,290); g.DrawLine(&p,cx,cy-18,cx,cy-3); }
-    text(g,power ? L"An" : L"Aus",px,202,pw,24,15,power ? TXT : DIM,1,true);
-    bool any = fxOn(), ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { any = true; DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
-    if (any) text(g,ok ? L"Screenshots und Videos\nbleiben hell" : L"Screenshots werden dunkel:\ndieses Windows ist zu alt",px-6,250,pw+12,40,12.5f,ok ? CYAN : Color(255,255,150,90),1,false,true);
-    text(g,std::wstring(L"1.4  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe"),px-6,326,pw+12,20,11.5f,DIM,1);
 }
 
 static void calPaint(HWND h, HDC dc) {
@@ -497,7 +496,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (int k = selfDim(); k < 100) { GdiFlush(); BYTE t[256]; for (int i = 0; i < 256; i++) t[i] = (BYTE)std::min(255,i*100/k);
             BYTE* p = (BYTE*)px; for (size_t i = 0, n = (size_t)r.right*r.bottom*4; i < n; i++) p[i] = t[p[i]]; }
         BitBlt(dc,0,0,r.right,r.bottom,md,0,0,SRCCOPY); SelectObject(md,o); DeleteObject(b); DeleteDC(md); EndPaint(h,&ps); return 0; }
-    case WM_NCHITTEST: { POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(h,&p); return (p.y/Z < 40 && !hit(p.x/Z,p.y/Z)) ? HTCAPTION : HTCLIENT; }
+    case WM_NCHITTEST: { POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(h,&p); return (p.y/Z < TOP && !hit(p.x/Z,p.y/Z)) ? HTCAPTION : HTCLIENT; }
     case WM_MOUSEMOVE: {
         if (!tracking) { TRACKMOUSEEVENT t{sizeof t,TME_LEAVE,h,0}; TrackMouseEvent(&t); tracking = true; }
         if (drag != -2) { setVal(drag,vOf(my)); return 0; }
@@ -523,7 +522,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONUP: if (drag != -2) { drag = -2; ReleaseCapture(); InvalidateRect(h,nullptr,FALSE); } return 0;
     case WM_CAPTURECHANGED: drag = -2; return 0;
     case WM_MOUSEWHEEL: { POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(h,&p); if (tab) return 0;
-        int c = sel; for (int i = 0; i < cols(); i++) if (p.x/Z >= colX(i) && p.x/Z < colX(i)+94) c = colOf(i);
+        int c = sel; for (int i = 0; i < cols(); i++) if (p.x/Z >= colX(i) && p.x/Z < colX(i)+colW()) c = colOf(i);
         setVal(c,getVal(c)+(GET_WHEEL_DELTA_WPARAM(w) > 0 ? 5 : -5)); return 0; }
     case WM_CHAR: if (editIdx != -2 && w >= '0' && w <= '9' && editBuf.size() < 3) { editBuf += (wchar_t)w; InvalidateRect(h,nullptr,FALSE); } return 0;
     case WM_KEYDOWN:
@@ -542,6 +541,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
             if (!top) SetWindowPos(h,f,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); raise(); }
         return 0;
+    case WM_SIZE: if (w == SIZE_MINIMIZED && !optTaskbar) ShowWindow(h,SW_HIDE); return 0;
     case WM_EXITSIZEMOVE: savePos(); InvalidateRect(h,nullptr,FALSE); return 0;
     case WM_TIMER: if (w == 1) { gamKeep(); fxKeep(); checkZ(); } else if (w == 4) { checkZ(); if (--burst <= 0) KillTimer(h,4); } else if (w == 2) { KillTimer(h,2); save(); } else if (w == 3) { KillTimer(h,3); enumScreens(); resize(true); keepOnScreen(); applyAll(); } return 0;
     case WM_DISPLAYCHANGE: SetTimer(h,3,600,nullptr); return 0;
@@ -568,7 +568,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         }
         if (!other[0]) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(HWND_BROADCAST,msgShow,0,0); return 0; }
     }
-    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.4"); SetUnhandledExceptionFilter(onCrash);
+    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.5"); SetUnhandledExceptionFilter(onCrash);
     power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optMouse = rd(L"app",L"mouse",0); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
     ULONG_PTR gt; GdiplusStartupInput gi; GdiplusStartup(&gt,&gi,nullptr);
     icoBig = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);

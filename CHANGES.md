@@ -1,5 +1,9 @@
 # Changes
 
+## 1.5
+- Much smaller window: on/off moved up next to the tabs, version and method moved to the options
+- No more title stub on the desktop when minimised without a taskbar button
+
 ## 1.4
 - New option: the mouse comes out at the same place when it changes between two screens of different real size, measured once with two clicks
 
