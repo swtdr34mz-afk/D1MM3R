@@ -1,5 +1,9 @@
 # Changes
 
+## 1.9
+- Monitor light: no more bright flashes while the monitor follows. The graphics card now waits for slow monitors and fades instead of stepping
+- The own window follows while the monitor light changes
+
 ## 1.8
 - New icon: a screen, half bright and half dimmed, in orange
 
