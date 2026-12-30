@@ -6,6 +6,8 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dwmapi.h>
+#include <physicalmonitorenumerationapi.h>
+#include <highlevelmonitorconfigurationapi.h>
 #include <objidl.h>
 #include <algorithm>
 using std::min; using std::max;
@@ -22,13 +24,14 @@ using namespace Gdiplus;
 #endif
 static const wchar_t* APP = L"D1MM3R";
 static const int MINB = 10;
-enum { WM_TRAY = WM_APP+1, WM_DROPZ, ID_TOGGLE = 100, ID_OPEN, ID_EXIT, ID_LEVEL = 200, HK_UP = 1, HK_DOWN, HK_TOGGLE };
+enum { WM_TRAY = WM_APP+1, WM_DROPZ, WM_HWREADY, ID_TOGGLE = 100, ID_OPEN, ID_EXIT, ID_LEVEL = 200, HK_UP = 1, HK_DOWN, HK_TOGGLE };
 
-struct Screen { std::wstring dev; RECT rc{}; bool on = true; int val = 60; HWND ov = nullptr; bool hidden = false;
-    WORD base[3][256]{}; bool haveBase = false, noGamma = false; int gam = 100, lowest = 0; ULONGLONG gamT = 0; };
+struct Screen { std::wstring dev; RECT rc{}; HMONITOR mon = nullptr; bool on = true; int val = 60; HWND ov = nullptr; bool hidden = false;
+    WORD base[3][256]{}; bool haveBase = false, noGamma = false; int gam = 100, tint = 0, lowest = 0; ULONGLONG gamT = 0; };
 static std::vector<Screen> S;
 static HINSTANCE hI; static HWND hMain; static HICON icoBig, icoSmall;
-static bool power = true, optTray = false, optBright = true, optCloseTray = false, optTaskbar = true, optKeys = false, optAuto = false, optSmooth = true, optMouse = false;
+static bool power = true, optTray = false, optBright = true, optCloseTray = false, optTaskbar = true, optKeys = false, optAuto = false, optSmooth = true, optMouse = false, optHw = false;
+static int warm = 0;         // 0 = normal colours, 100 = candle light
 static int tab = 0, drag = -2, editIdx = -2, sel = 0; static std::wstring editBuf;
 static int hotId = -1; static float Z = 1; static UINT msgTaskbar, msgShow; static bool tracking = false;
 static std::wstring ini;
@@ -38,7 +41,7 @@ static bool hasAll() { return S.size() > 1; }
 static int cols() { return (int)S.size() + (hasAll() ? 1 : 0); }
 static const float TOP = 32;             // height of the title bar
 static float W() { return std::max(272.f, 20.f + cols()*84.f); }
-static float H() { return 272.f; }
+static float H() { return 298.f; }
 static float colW() { return (W()-28-(cols()-1)*8)/cols(); }
 static int colOf(int i) { return hasAll() ? i-1 : i; }
 static float colX(int i) { return 14.f + i*(colW()+8); }
@@ -54,7 +57,7 @@ static void savePos() {
 }
 static void save() {
     wr(L"app", L"power", power); wr(L"app", L"tray", optTray); wr(L"app", L"bright", optBright);
-    wr(L"app", L"closetray", optCloseTray); wr(L"app", L"taskbar", optTaskbar); wr(L"app", L"keys", optKeys); wr(L"app", L"smooth", optSmooth); wr(L"app", L"mouse", optMouse);
+    wr(L"app", L"closetray", optCloseTray); wr(L"app", L"taskbar", optTaskbar); wr(L"app", L"keys", optKeys); wr(L"app", L"smooth", optSmooth); wr(L"app", L"mouse", optMouse); wr(L"app", L"hw", optHw); wr(L"app", L"warm", warm);
     for (auto& s : S) { wr(s.dev.c_str(), L"on", s.on); wr(s.dev.c_str(), L"val", s.val); }
 }
 static const wchar_t* RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -114,7 +117,7 @@ static void logLine(const std::string& t) {
 #ifdef FAKE_GAMMA
 static WORD fake[3][256]; static bool fakeInit = false; static int fakeSets = 0;
 static BOOL gGet(HDC, void* p) { if (!fakeInit) { for (auto& c : fake) for (int i = 0; i < 256; i++) c[i] = (WORD)(i*257); fakeInit = true; } if (fakeSets == 4) { fakeSets++; for (auto& c : fake) for (int i = 0; i < 256; i++) c[i] = (WORD)(i*257); logLine("TEST: someone reset the table"); } memcpy(p,fake,sizeof fake); return TRUE; }
-static BOOL gSet(HDC, void* p) { fakeInit = true; WORD* w = (WORD*)p; logLine("TEST: set " + std::to_string(w[255]*100/65535) + (w[255] < 32700 ? " refused" : "")); if (w[255] < 32700) return FALSE; fakeSets++; memcpy(fake,p,sizeof fake); return TRUE; }
+static BOOL gSet(HDC, void* p) { fakeInit = true; WORD* w = (WORD*)p; bool no = w[255] < 32700 || w[511] < 32700 || w[767] < 32700; logLine("TEST: set " + std::to_string(w[255]*100/65535) + "/" + std::to_string(w[511]*100/65535) + "/" + std::to_string(w[767]*100/65535) + (no ? " refused" : "")); if (no) return FALSE; fakeSets++; memcpy(fake,p,sizeof fake); return TRUE; }
 #else
 static BOOL gGet(HDC d, void* p) { return GetDeviceGammaRamp(d,p); }
 static BOOL gSet(HDC d, void* p) { return SetDeviceGammaRamp(d,p); }
@@ -132,15 +135,19 @@ static bool hdrOn(const std::wstring& dev) {      // with HDR Windows ignores th
     }
     return false;
 }
-static bool rampPut(Screen& s, int v) {
-    WORD t[3][256], b[3][256]; for (int c = 0; c < 3; c++) for (int i = 0; i < 256; i++) t[c][i] = (WORD)((unsigned)s.base[c][i]*v/100);
+// warm light takes away blue and some green; no channel may go below what Windows allows (s.lowest)
+static unsigned chan(const Screen& s, int c) { double f = s.gam*(c == 1 ? 1-0.24*s.tint/100 : c == 2 ? 1-0.50*s.tint/100 : 1.0)*10; return (unsigned)std::lround(std::max(f,s.lowest*10.0)); }   // per mille
+static bool rampPut(Screen& s) {
+    WORD t[3][256], b[3][256]; for (int c = 0; c < 3; c++) for (int i = 0, f = chan(s,c); i < 256; i++) t[c][i] = (WORD)((unsigned)s.base[c][i]*f/1000);
     HDC d = CreateDCW(L"DISPLAY",s.dev.c_str(),nullptr,nullptr); if (!d) return false;
-    bool ok = gSet(d,t) && gGet(d,b) && std::abs((int)b[1][255]-(int)t[1][255]) < 1400; DeleteDC(d); return ok;
+    bool ok = gSet(d,t) && gGet(d,b); for (int c = 0; c < 3; c++) ok = ok && std::abs((int)b[c][255]-(int)t[c][255]) < 1400; DeleteDC(d); return ok;
 }
-static void gamApply(Screen& s, int v) {
+static bool gamActive(const Screen& s) { return s.gam < 100 || s.tint > 0; }
+static void gamReset(Screen& s) { s.gam = 100; s.tint = 0; int l = s.lowest; s.lowest = 0; rampPut(s); s.lowest = l; }
+static void gamApply(Screen& s, int v, int w) {
     if (s.noGamma) return;
     if (!s.haveBase) {
-        if (v >= 100) return;
+        if (v >= 100 && !w) return;
         if (hdrOn(s.dev)) { s.noGamma = true; logLine("graphics card: HDR is on, not possible"); return; }
         FILE* f = _wfopen(rampFile(s).c_str(),L"rb");      // left over: D1MM3R was killed last time, the file holds the real colours
         if (f) { s.haveBase = fread(s.base,1,sizeof s.base,f) == sizeof s.base; fclose(f); }
@@ -150,33 +157,115 @@ static void gamApply(Screen& s, int v) {
             f = _wfopen(rampFile(s).c_str(),L"wb"); if (f) { fwrite(s.base,1,sizeof s.base,f); fclose(f); }
         }
     }
-    if (v == s.gam) return;
-    int t = std::max(v,s.lowest); if (t == s.gam) return;
-    while (t < 100 && !rampPut(s,t)) s.lowest = ++t;       // refused: as dark as Windows allows
-    if (t >= 100) { rampPut(s,100); if (v < 90) { s.noGamma = true; logLine("graphics card: refused"); } s.gam = 100; return; }
-    if (s.gam == 100) logLine("graphics card: works, " + std::to_string(t) + " % (wanted " + std::to_string(v) + " %)");
-    s.gam = t;
+    if (std::max(v,s.lowest) == s.gam && w == s.tint) return;
+    bool was = gamActive(s); if (v >= 100 && !w) { gamReset(s); return; }
+    for (s.tint = w, s.gam = std::max(v,s.lowest); !rampPut(s); s.gam = std::max(v,s.lowest)) {       // refused: as dark as Windows allows
+        s.lowest = s.lowest < 40 ? 40 : s.lowest+2;
+        if (s.lowest > 100) { s.lowest = 0; gamReset(s); s.noGamma = true; logLine("graphics card: refused"); return; }
+    }
+    if (!was) logLine("graphics card: works, " + std::to_string(s.gam) + " % (wanted " + std::to_string(v) + " %), warm " + std::to_string(w) + ", limit " + std::to_string(s.lowest));
 }
 static void gamKeep() {      // another program or Windows itself has reset the table
-    for (auto& s : S) if (!s.noGamma && s.haveBase && s.gam < 100 && GetTickCount64()-s.gamT > 2000) {
+    for (auto& s : S) if (!s.noGamma && s.haveBase && gamActive(s) && GetTickCount64()-s.gamT > 2000) {
         WORD b[3][256]; HDC d = CreateDCW(L"DISPLAY",s.dev.c_str(),nullptr,nullptr); if (!d) continue;
-        bool same = !gGet(d,b) || std::abs((int)b[1][255]-(int)((unsigned)s.base[1][255]*s.gam/100)) < 1400; DeleteDC(d);
-        if (!same) { s.gamT = GetTickCount64(); rampPut(s,s.gam); }
+        bool same = !gGet(d,b); if (!same) { same = true; for (int c = 0; c < 3; c++) same = same && std::abs((int)b[c][255]-(int)((unsigned)s.base[c][255]*chan(s,c)/1000)) < 1400; } DeleteDC(d);
+        if (!same) { s.gamT = GetTickCount64(); rampPut(s); }
     }
 }
-static void gamOff() { for (auto& s : S) if (s.haveBase) { if (s.gam < 100) rampPut(s,100); s.gam = 100; s.haveBase = false; DeleteFileW(rampFile(s).c_str()); } }
+static void gamOff() { for (auto& s : S) if (s.haveBase) { if (gamActive(s)) gamReset(s); s.haveBase = false; DeleteFileW(rampFile(s).c_str()); } }
 static LONG WINAPI onCrash(EXCEPTION_POINTERS*) { gamOff(); return EXCEPTION_CONTINUE_SEARCH; }
 
+// ---------- the light in the monitor itself (DDC/CI) ----------
+// Every command takes about 50 ms and some monitors take much longer to answer, so all of it runs in its own thread.
+// The monitor keeps its brightness when D1MM3R is gone: the original value is in the settings file (hw0) for as long as it is changed.
+static std::wstring monId(const std::wstring& dev);
+struct Hw { std::wstring dev, id; HMONITOR mon = nullptr; HANDLE h = nullptr; int mn = 0, b0 = 0, want = -1, now = -1, st = 0, fails = 0; bool proven = false, was = false; ULONGLONG t = 0; };   // st: 0 asking, 1 works, -1 does not
+static std::vector<Hw> hw; static std::vector<HANDLE> hwOld; static SRWLOCK hwLock = SRWLOCK_INIT; static HANDLE hwEv, hwThread; static bool hwStop = false;
+#ifdef FAKE_HW
+static bool hwOpen(Hw& x) { x.h = (HANDLE)(x.dev.back() == L'b' ? 2 : 1); Sleep(150); return true; }
+static bool hwGet(HANDLE h, DWORD& a, DWORD& c, DWORD& b) { Sleep(50); if (h == (HANDLE)2 && _wgetenv(L"HWONE")) return false; a = 0; b = 100; c = rd(L"fake",h == (HANDLE)2 ? L"m2" : L"m1",80); return true; }
+static bool hwSet(HANDLE h, int v) { Sleep(50); wr(L"fake",h == (HANDLE)2 ? L"m2" : L"m1",v); logLine("TEST: monitor " + std::to_string((int)(INT_PTR)h) + " = " + std::to_string(v)); return true; }
+static void hwClose(HANDLE) {}
+#else
+static bool hwOpen(Hw& x) { DWORD n = 0; if (!GetNumberOfPhysicalMonitorsFromHMONITOR(x.mon,&n) || !n) return false; std::vector<PHYSICAL_MONITOR> p(n); if (!GetPhysicalMonitorsFromHMONITOR(x.mon,n,p.data())) return false; x.h = p[0].hPhysicalMonitor; for (DWORD i = 1; i < n; i++) DestroyPhysicalMonitor(p[i].hPhysicalMonitor); return true; }
+static bool hwGet(HANDLE h, DWORD& a, DWORD& c, DWORD& b) { for (int i = 0; i < 3; i++) { if (GetMonitorBrightness(h,&a,&c,&b)) return true; Sleep(80); } return false; }
+static bool hwSet(HANDLE h, int v) { return SetMonitorBrightness(h,(DWORD)v); }
+static void hwClose(HANDLE h) { DestroyPhysicalMonitor(h); }
+#endif
+static DWORD WINAPI hwMain(void*) {
+    for (;;) {
+        AcquireSRWLockExclusive(&hwLock); std::vector<HANDLE> old; old.swap(hwOld); Hw x; int job = 0;
+        for (auto& e : hw) if (e.st == 0 && !hwStop) { x = e; job = 1; break; }
+        if (!job) for (auto& e : hw) if (e.st == 1 && e.want >= 0 && e.want != e.now) { x = e; job = 2; break; }
+        bool stop = hwStop; ReleaseSRWLockExclusive(&hwLock);
+        for (HANDLE h : old) hwClose(h);
+        if (!job) { if (stop) return 0; WaitForSingleObject(hwEv,INFINITE); continue; }
+        DWORD a = 0, c = 0, b = 0;
+        if (job == 1) {
+            bool ok = hwOpen(x) && hwGet(x.h,a,c,b) && b > a; int left = rd(x.id.c_str(),L"hw0",-1);
+            if (ok) { x.mn = a; x.now = c; x.b0 = left > (int)a && left <= (int)b ? left : (int)c; ok = x.b0 > x.mn; }
+            x.st = ok ? 1 : -1; x.was = false; logLine("monitor light: " + std::string(ok ? "works, now " : "not possible, ") + std::to_string(c) + " of " + std::to_string(b) + (left >= 0 ? ", original " + std::to_string(left) : ""));
+        } else {
+            if (x.now == x.b0 && x.want != x.b0) {      // changed at the monitor's own buttons in the meantime?
+                if (GetTickCount64()-x.t > 2000 && hwGet(x.h,a,c,b) && (int)c > x.mn && (int)c != x.b0) { x.b0 = x.now = c; x.want = -1; }
+                else wr(x.id.c_str(),L"hw0",x.b0);
+            }
+            int from = x.now; if (x.want >= 0) {
+                if (hwSet(x.h,x.want)) { x.now = x.want; x.fails = 0; } else if (++x.fails >= 5) { x.st = -1; logLine("monitor light: monitor no longer answers"); }
+                x.t = GetTickCount64();
+                if (!x.proven && x.st == 1 && !x.fails && std::abs(x.now-from) > 5) {      // some monitors say yes and do nothing
+                    Sleep(150); if (hwGet(x.h,a,c,b) && std::abs((int)c-x.now) > std::abs(x.now-from)/2) { hwSet(x.h,x.b0); x.st = -1; logLine("monitor light: monitor ignores it"); } x.proven = true; }
+                if (x.now == x.b0 || x.st < 0) WritePrivateProfileStringW(x.id.c_str(),L"hw0",nullptr,ini.c_str());
+                Sleep(x.fails ? 120 : 40);
+            }
+        }
+        AcquireSRWLockExclusive(&hwLock); bool found = false; int st = 0, b0 = 0;
+        for (auto& e : hw) if (e.mon == x.mon && e.dev == x.dev && (job == 1 || e.h == x.h)) { found = true; st = e.st; b0 = e.b0; int w = e.want; e = x; e.want = w; }
+        if (!found && x.h && job == 1) hwOld.push_back(x.h);
+        ReleaseSRWLockExclusive(&hwLock);
+        if (found && (job == 1 || st != x.st || b0 != x.b0) && hMain) PostMessageW(hMain,WM_HWREADY,0,0);
+    }
+}
+static int hwState(const Screen& s) { AcquireSRWLockShared(&hwLock); int r = -2; for (auto& e : hw) if (e.dev == s.dev) r = e.st == 0 && e.was ? 1 : e.st; ReleaseSRWLockShared(&hwLock); return r; }
+static bool hwOk(const Screen& s) { return optHw && hwState(s) == 1; }
+static void hwList(bool fresh) {        // which monitors are there; asks them when the option is on or one was left dark last time
+    bool need = optHw; for (auto& s : S) if (rd(monId(s.dev).c_str(),L"hw0",-1) >= 0) need = true;
+    AcquireSRWLockExclusive(&hwLock);
+    std::vector<std::wstring> was; for (auto& e : hw) if (e.st == 1 || e.was) was.push_back(e.id);      // screens came back: do not darken twice while asking again
+    if (fresh) { for (auto& e : hw) if (e.h) hwOld.push_back(e.h); hw.clear(); }
+    if (need && hw.empty()) for (auto& s : S) { Hw x; x.dev = s.dev; x.id = monId(s.dev); x.mon = s.mon; x.was = std::find(was.begin(),was.end(),x.id) != was.end(); hw.push_back(x); }
+    bool any = !hw.empty(); ReleaseSRWLockExclusive(&hwLock);
+    if (any && !hwThread) { hwEv = CreateEventW(nullptr,FALSE,FALSE,nullptr); hwThread = CreateThread(nullptr,0,hwMain,nullptr,0,nullptr); }
+    if (hwEv) SetEvent(hwEv);
+}
+static void hwQuit() {
+    if (!hwThread) return;
+    AcquireSRWLockExclusive(&hwLock); for (auto& e : hw) e.want = e.b0; hwStop = true; ReleaseSRWLockExclusive(&hwLock); SetEvent(hwEv);
+    WaitForSingleObject(hwThread,3500); hwThread = nullptr;
+}
+
 static int wanted(const Screen& s) { return power && s.on ? s.val : 100; }
+// What the picture still has to do after the monitor has done its part. The monitor covers 100 to 50 %:
+// half the picture value is about a fifth of the light, and that is roughly how far a monitor goes down.
+static int soft(const Screen& s) { int v = wanted(s); return !hwOk(s) ? v : v >= 50 ? 100 : v*2; }
+static void hwUpdate() {
+    AcquireSRWLockExclusive(&hwLock);
+    for (auto& e : hw) for (auto& s : S) if (s.dev == e.dev && e.st == 1) {
+        double l = std::pow((optHw ? wanted(s) : 100)/100.0,2.2), k = std::clamp((l-0.22)/(1-0.22),0.0,1.0); e.want = e.mn+(int)std::lround(k*(e.b0-e.mn)); }
+    ReleaseSRWLockExclusive(&hwLock); if (hwEv) SetEvent(hwEv);
+}
 static void fxUpdate() {
+    hwUpdate();
     bool all = true; int top = MINB;
-    for (auto& s : S) { if (optSmooth) gamApply(s,wanted(s)); else if (s.haveBase) gamApply(s,100); if (s.noGamma) all = false; top = std::max(top,wanted(s)); }
+    for (auto& s : S) { gamApply(s,optSmooth ? soft(s) : 100,power && s.on ? warm : 0); if (s.noGamma) all = false; top = std::max(top,soft(s)); }
     if (all) { fxApply(100); return; }
     if (optSmooth && fxState == 0 && top < 100) { fxStart(); logLine("Windows effect: state " + std::to_string(fxState)); }
     bool none = true; for (auto& s : S) if (!s.noGamma) none = false;
     fxApply(optSmooth && none ? top : 100);
 }
-static bool gamOn() { for (auto& s : S) if (s.gam < 100) return true; return false; }
+static bool canWarm() { for (auto& s : S) if (!s.noGamma) return true; return false; }
+static bool hwOn() { for (auto& s : S) if (hwOk(s) && wanted(s) < 100) return true; return false; }
+static bool gamOn() { for (auto& s : S) if (gamActive(s)) return true; return false; }
 static bool fxOn() { return optSmooth && (gamOn() || (fxState == 1 && fxNow < 100)); }
 
 // ---------- overlays ----------
@@ -194,7 +283,7 @@ static HWND makeOverlay(const RECT& r) {
     return h;
 }
 static void applyOne(Screen& s) {
-    int rest = (int)std::lround(100.0*wanted(s)/(s.gam < 100 ? s.gam : fxState == 1 ? fxNow : 100)); bool show = rest < 99;
+    int rest = (int)std::lround(100.0*soft(s)/(s.gam < 100 ? s.gam : fxState == 1 ? fxNow : 100)); bool show = rest < 99;
     if (!show) { if (IsWindowVisible(s.ov)) ShowWindow(s.ov, SW_HIDE); return; }
     SetLayeredWindowAttributes(s.ov, 0, (BYTE)std::lround(255.0*(100-rest)/100), LWA_ALPHA);
     if (!s.hidden) s.hidden = SetWindowDisplayAffinity(s.ov, WDA_EXCLUDEFROMCAPTURE);
@@ -232,7 +321,7 @@ static void CALLBACK winEvent(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, D
 }
 static BOOL CALLBACK monCb(HMONITOR m, HDC, LPRECT, LPARAM p) {
     MONITORINFOEXW mi; mi.cbSize = sizeof mi; if (!GetMonitorInfoW(m, &mi)) return TRUE;
-    Screen s; s.dev = mi.szDevice; s.rc = mi.rcMonitor;
+    Screen s; s.dev = mi.szDevice; s.rc = mi.rcMonitor; s.mon = m;
     s.on = rd(s.dev.c_str(), L"on", 1); s.val = std::clamp(rd(s.dev.c_str(), L"val", 60), MINB, 100);
     ((std::vector<Screen>*)p)->push_back(s); return TRUE;
 }
@@ -248,7 +337,7 @@ static void enumScreens() {
 #endif
     std::sort(S.begin(), S.end(), [](const Screen& a, const Screen& b) {
         return a.dev.size() != b.dev.size() ? a.dev.size() < b.dev.size() : a.dev < b.dev; });
-    fxUpdate(); for (auto& s : S) { s.ov = makeOverlay(s.rc); applyOne(s); }
+    hwList(true); fxUpdate(); for (auto& s : S) { s.ov = makeOverlay(s.rc); applyOne(s); }
     sel = 0; editIdx = drag = -2; mouseUpdate();
 }
 
@@ -395,20 +484,32 @@ static Opt opts[] = {
     { L"Mit Windows starten", nullptr, &optAuto },
     { L"Minimiert starten", nullptr, &optTray },
     { L"Flackerfrei abdunkeln", nullptr, &optSmooth },
+    { L"Monitorlicht mitregeln", nullptr, &optHw },
     { L"Dieses Fenster hell lassen", nullptr, &optBright },
     { L"X schließt nur in den Infobereich", nullptr, &optCloseTray },
     { L"In der Taskleiste zeigen", nullptr, &optTaskbar },
     { L"Maus an derselben Stelle", nullptr, &optMouse },
     { L"Tastenkürzel", L"Strg+Alt+Bild auf/ab, Strg+Alt+Ende", &optKeys } };
+static const wchar_t* hwText() {
+    static std::wstring t; t = opts[3].t; if (!optHw) return t.c_str(); int ok = 0, no = 0, last = 0;
+    for (size_t i = 0; i < S.size(); i++) { int st = hwState(S[i]); if (st == 1) { ok++; last = (int)i+1; } else if (st == -1) no++; }
+    if (ok+no < (int)S.size()) t = L"Monitorlicht (frage nach …)"; else if (!ok) t = L"Monitorlicht (geht hier nicht)"; else if (no) t = ok == 1 ? L"Monitorlicht (nur Bildschirm " + std::to_wstring(last) + L")" : L"Monitorlicht (nicht bei allen)";
+    return t.c_str();
+}
 static float optY(int i) { return 68.f + i*22.f; }
 static float swX() { return W()-14-44; }
-// hit ids: 1 min, 2 close, 10/11 tabs, 20 power, 30+i checkbox, 50+i fader, 70+i value, 90+i option, 110 measure
+// hit ids: 1 min, 2 close, 10/11 tabs, 20 power, 30+i checkbox, 50+i fader, 70+i value, 90+i option, 110 measure, 120 warm
+static float wx0() { return 60; }
+static float wx1() { return W()-62; }
+static void setWarm(int v) { v = std::clamp(v,0,100); if (v == warm) return; warm = v; applyAll(); }
+static int warmAt(float x) { int v = (int)std::lround((x-wx0())*100/(wx1()-wx0())); return v < 3 ? 0 : v; }
 static int hit(float x, float y) {
     float w = W(), cw = colW();
     if (y < TOP) return x >= w-36 ? 2 : x >= w-72 ? 1 : 0;
     if (y < 62) { if (x >= swX()-4) return 20; if (x >= 14 && x < 98) return 10; if (x >= 98 && x < 170) return 11; return 0; }
-    if (tab == 1) { if (S.size() == 2 && y >= optY(6)-2 && y < optY(6)+20 && x >= w-84) return 110;
-        for (int i = 0; i < 8; i++) if (y >= optY(i)-2 && y < optY(i)+20 && x >= 10 && x < w-10) return 90+i; return 0; }
+    if (tab == 1) { if (S.size() == 2 && y >= optY(7)-2 && y < optY(7)+20 && x >= w-84) return 110;
+        for (int i = 0; i < 9; i++) if (y >= optY(i)-2 && y < optY(i)+20 && x >= 10 && x < w-10) return 90+i; return 0; }
+    if (y >= 264) return canWarm() ? 120 : 0;
     for (int i = 0; i < cols(); i++) { float X = colX(i); if (x < X || x >= X+cw) continue;
         if (y >= 68 && y < 92) return 30+i; if (y >= 92 && y < 224) return 50+i; if (y >= 226 && y < 254) return 70+i; }
     return 0;
@@ -426,12 +527,12 @@ static void paint(Graphics& g) {
     { float x = swX(), y = 34, cx = x+22, cy = y+11.5f; box(g,x,y,44,22,6,power ? CYAN : PANEL,power ? CYAN : hotId == 20 ? DIM : LINE);      // on/off
       Pen p(power ? BG : hotId == 20 ? TXT : DIM,2); p.SetStartCap(LineCapRound); p.SetEndCap(LineCapRound); g.DrawArc(&p,cx-5.5f,cy-5.5f,11.f,11.f,-50,280); g.DrawLine(&p,cx,cy-7,cx,cy-1); }
     if (tab == 1) {
-        for (int i = 0; i < 8; i++) { check(g,14,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei (geht hier nicht)" : opts[i].v == &optMouse && S.size() != 2 ? L"Maus passend (nur bei 2 Schirmen)" : opts[i].t,38,optY(i)-3,w-46,24,13,TXT);
+        for (int i = 0; i < 9; i++) { check(g,14,optY(i),*opts[i].v,hotId == 90+i); text(g,opts[i].v == &optSmooth && optSmooth && fxState < 0 && !fxOn() && power ? L"Flackerfrei (geht hier nicht)" : opts[i].v == &optMouse && S.size() != 2 ? L"Maus passend (nur bei 2 Schirmen)" : opts[i].v == &optHw ? hwText() : opts[i].t,38,optY(i)-3,w-46,24,13,TXT);
             if (opts[i].sub) text(g,opts[i].sub,38,optY(i)+16,w-46,16,11.5f,DIM); }
-        if (S.size() == 2) text(g,L"Einmessen",w-84,optY(6)-3,72,24,13,hotId == 110 ? TXT : CYAN,2);
+        if (S.size() == 2) text(g,L"Einmessen",w-84,optY(7)-3,72,24,13,hotId == 110 ? TXT : CYAN,2);
         bool ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
-        text(g,ok ? std::wstring(L"1.5  ·  ") + (!power ? L"aus" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
-             12,254,w-24,16,11,ok ? DIM : Color(255,255,150,90),2);
+        text(g,ok ? std::wstring(L"1.6  ·  ") + (!power ? L"aus" : hwOn() ? gamOn() ? L"Monitor + Grafikkarte" : L"Monitor" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
+             12,279,w-24,16,11,ok ? DIM : Color(255,255,150,90),2);
         return;
     }
     for (int i = 0; i < cols(); i++) {
@@ -448,6 +549,14 @@ static void paint(Graphics& g) {
         bool ed = editIdx == c; box(g,cx-27,228,54,24,5,BG,ed ? CYAN : hotId == 70+i ? DIM : LINE);
         text(g,ed ? editBuf + L"|" : std::to_wstring(v)+L" %",cx-27,228,54,24,13,act ? TXT : DIM,1);
     }
+    static const Color OR(255,255,160,64); bool can = canWarm(), act = can && power && warm > 0; float y = 279, x0 = wx0(), x1 = wx1(), x = x0+(x1-x0)*warm/100;      // warm light
+    text(g,L"Warm",12,y-12,46,24,13,can ? TXT : DIM);
+    if (!can) { text(g,L"geht hier nicht",x0-6,y-12,w-x0-8,24,13,DIM); return; }
+    box(g,x0-4,y-3,x1-x0+8,6,3,Color(255,8,9,11),LINE);
+    if (x-x0 > 3) { GraphicsPath p; rr(p,x0-3,y-2,x-x0+3,4,2); SolidBrush b(act ? OR : LINE); g.FillPath(&b,&p); }
+    { GraphicsPath p; rr(p,x-7,y-9,14,18,4); LinearGradientBrush b(PointF(0,y-10),PointF(0,y+10),Color(255,84,93,103),Color(255,40,46,53)); g.FillPath(&b,&p);
+      Pen n((hotId == 120 || drag == -3) ? OR : Color(255,8,9,11),1); g.DrawPath(&n,&p); Pen m(act ? OR : DIM,2); g.DrawLine(&m,x,y-5,x,y+5); }
+    text(g,warm ? std::to_wstring(warm)+L" %" : L"aus",w-56,y-12,44,24,13,act ? TXT : DIM,2);
 }
 
 static void calPaint(HWND h, HDC dc) {
@@ -499,11 +608,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_NCHITTEST: { POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(h,&p); return (p.y/Z < TOP && !hit(p.x/Z,p.y/Z)) ? HTCAPTION : HTCLIENT; }
     case WM_MOUSEMOVE: {
         if (!tracking) { TRACKMOUSEEVENT t{sizeof t,TME_LEAVE,h,0}; TrackMouseEvent(&t); tracking = true; }
+        if (drag == -3) { setWarm(warmAt(mx)); return 0; }
         if (drag != -2) { setVal(drag,vOf(my)); return 0; }
         int n = hit(mx,my); if (n != hotId) { hotId = n; InvalidateRect(h,nullptr,FALSE); } return 0; }
     case WM_MOUSELEAVE: tracking = false; hotId = -1; InvalidateRect(h,nullptr,FALSE); return 0;
     case WM_SETCURSOR: if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, hotId > 0 ? IDC_HAND : IDC_ARROW)); return TRUE; } break;
-    case WM_LBUTTONDBLCLK: { int n = hit(mx,my); if (n >= 50 && n < 70) { drag = -2; ReleaseCapture(); setVal(colOf(n-50),100); return 0; } } // fall through
+    case WM_LBUTTONDBLCLK: { int n = hit(mx,my); if (n == 120) { drag = -2; ReleaseCapture(); setWarm(0); return 0; } if (n >= 50 && n < 70) { drag = -2; ReleaseCapture(); setVal(colOf(n-50),100); return 0; } } // fall through
     case WM_LBUTTONDOWN: {
         int n = hit(mx,my); if (!(n >= 70 && n < 90)) commit();
         if (n == 1) { if (optTaskbar) ShowWindow(h,SW_MINIMIZE); else ShowWindow(h,SW_HIDE); }
@@ -513,15 +623,17 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (n >= 30 && n < 50) { int c = colOf(n-30); if (c >= 0) { S[c].on = !S[c].on; applyAll(); } }
         else if (n >= 50 && n < 70) { sel = drag = colOf(n-50); SetCapture(h); setVal(drag,vOf(my)); }
         else if (n >= 70 && n < 90) { commit(); sel = editIdx = colOf(n-70); editBuf.clear(); InvalidateRect(h,nullptr,FALSE); }
+        else if (n == 120) { drag = -3; SetCapture(h); setWarm(warmAt(mx)); InvalidateRect(h,nullptr,FALSE); }
         else if (n == 110) { optMouse = true; calStart(); }
         else if (n >= 90) { bool* v = opts[n-90].v; *v = !*v; if (v == &optSmooth) { if (*v) { if (fxState < 0) fxState = 0; for (auto& s : S) s.noGamma = false; } applyAll(); }
-            if (v == &optAuto) { autoSet(*v); optAuto = autoGet(); } if (v == &optKeys) keys(); if (v == &optMouse) { if (S.size() != 2) *v = false; if (!mouseUpdate() && *v) calStart(); } if (v == &optTaskbar) taskbarStyle(true);
+            if (v == &optHw) { hwList(*v); applyAll(); } if (v == &optAuto) { autoSet(*v); optAuto = autoGet(); } if (v == &optKeys) keys(); if (v == &optMouse) { if (S.size() != 2) *v = false; if (!mouseUpdate() && *v) calStart(); } if (v == &optTaskbar) taskbarStyle(true);
             if (v == &optBright) { if (!*v) SetWindowPos(h,HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); raise(); }
             save(); InvalidateRect(h,nullptr,FALSE); }
         return 0; }
     case WM_LBUTTONUP: if (drag != -2) { drag = -2; ReleaseCapture(); InvalidateRect(h,nullptr,FALSE); } return 0;
     case WM_CAPTURECHANGED: drag = -2; return 0;
     case WM_MOUSEWHEEL: { POINT p{GET_X_LPARAM(l),GET_Y_LPARAM(l)}; ScreenToClient(h,&p); if (tab) return 0;
+        if (p.y/Z >= 264) { if (canWarm()) setWarm(warm+(GET_WHEEL_DELTA_WPARAM(w) > 0 ? 5 : -5)); return 0; }
         int c = sel; for (int i = 0; i < cols(); i++) if (p.x/Z >= colX(i) && p.x/Z < colX(i)+colW()) c = colOf(i);
         setVal(c,getVal(c)+(GET_WHEEL_DELTA_WPARAM(w) > 0 ? 5 : -5)); return 0; }
     case WM_CHAR: if (editIdx != -2 && w >= '0' && w <= '9' && editBuf.size() < 3) { editBuf += (wchar_t)w; InvalidateRect(h,nullptr,FALSE); } return 0;
@@ -534,6 +646,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: { int id = LOWORD(w); if (id == ID_TOGGLE) setPower(!power); else if (id == ID_OPEN) openMain(); else if (id == ID_EXIT) DestroyWindow(h);
         else if (id > ID_LEVEL && id <= ID_LEVEL+100) { power = true; setVal(S.size() > 1 ? -1 : 0,id-ID_LEVEL); } return 0; }
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) { commit(); PostMessageW(h,WM_DROPZ,0,0); } else PostMessageW(h,WM_DROPZ,1,0); return 0;
+    case WM_HWREADY: applyAll(); return 0;
     case WM_DROPZ:
         if (w) raise();
         else if (optBright && GetForegroundWindow() != h) { HWND f = GetForegroundWindow();
@@ -547,8 +660,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DISPLAYCHANGE: SetTimer(h,3,600,nullptr); return 0;
     case WM_DPICHANGED: { Z = LOWORD(w)/96.f; RECT* r = (RECT*)l; SetWindowPos(h,nullptr,r->left,r->top,(int)std::lround(W()*Z),(int)std::lround(H()*Z),SWP_NOZORDER|SWP_NOACTIVATE); InvalidateRect(h,nullptr,FALSE); return 0; }
     case WM_CLOSE: if (optCloseTray) ShowWindow(h,SW_HIDE); else DestroyWindow(h); return 0;
-    case WM_ENDSESSION: if (w) { save(); savePos(); gamOff(); } return 0;
-    case WM_DESTROY: if (calWin[0]) calEnd(false); save(); optMouse = false; mouseUpdate(); savePos(); tray(NIM_DELETE); for (auto& s : S) DestroyWindow(s.ov); gamOff(); fxApply(100); if (fxState == 1) magDone(); PostQuitMessage(0); return 0;
+    case WM_ENDSESSION: if (w) { save(); savePos(); gamOff(); hwQuit(); } return 0;
+    case WM_DESTROY: if (calWin[0]) calEnd(false); save(); optMouse = false; mouseUpdate(); savePos(); tray(NIM_DELETE); for (auto& s : S) DestroyWindow(s.ov); gamOff(); hwQuit(); fxApply(100); if (fxState == 1) magDone(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(h,m,w,l);
 }
@@ -568,8 +681,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         }
         if (!other[0]) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(HWND_BROADCAST,msgShow,0,0); return 0; }
     }
-    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.5"); SetUnhandledExceptionFilter(onCrash);
-    power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optMouse = rd(L"app",L"mouse",0); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
+    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.6"); SetUnhandledExceptionFilter(onCrash);
+    power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optMouse = rd(L"app",L"mouse",0); optHw = rd(L"app",L"hw",0); warm = std::clamp(rd(L"app",L"warm",0),0,100); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
     ULONG_PTR gt; GdiplusStartupInput gi; GdiplusStartup(&gt,&gi,nullptr);
     icoBig = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);
     icoSmall = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),0);
