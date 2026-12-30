@@ -1,5 +1,8 @@
 # Changes
 
+## 1.8
+- New icon: a screen, half bright and half dimmed, in orange
+
 ## 1.7
 - Monitor light no longer stutters: the graphics card dims at once and the monitor follows in small steps while the picture gets brighter by the same amount
 - Both monitors move at the same time

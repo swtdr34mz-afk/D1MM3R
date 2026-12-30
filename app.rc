@@ -2,15 +2,15 @@
 1 ICON "app.ico"
 1 24 "app.manifest"
 1 VERSIONINFO
-FILEVERSION 1,7,0,0
-PRODUCTVERSION 1,7,0,0
+FILEVERSION 1,8,0,0
+PRODUCTVERSION 1,8,0,0
 FILETYPE VFT_APP
 BEGIN BLOCK "StringFileInfo" BEGIN BLOCK "040704B0" BEGIN
 VALUE "CompanyName","swtdr34mz"
 VALUE "FileDescription","D1MM3R"
-VALUE "FileVersion","1.7"
+VALUE "FileVersion","1.8"
 VALUE "ProductName","D1MM3R"
-VALUE "ProductVersion","1.7"
+VALUE "ProductVersion","1.8"
 VALUE "OriginalFilename","D1MM3R.exe"
 END END
 BLOCK "VarFileInfo" BEGIN VALUE "Translation",0x407,1200 END END

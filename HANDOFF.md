@@ -1,6 +1,6 @@
 # HANDOFF
 
-**Stand (30.12.2026):** 1.7 ist gebaut und ausgeliefert: Monitorlicht ohne Ruckeln (nur simuliert geprüft). 1.6: Regler „Warm“ und Option „Monitorlicht mitregeln“ (DDC/CI über `dxva2`), beides nur mit simulierten Monitoren geprüft. Davor 1.5: kompaktes Fenster (Schalter oben neben den Reitern) plus die Maus-Funktion aus 1.4 (`mouse.h`, Hook in `main.cpp`). 1.3 lief auf dem Ziel-PC (RTX 4070 Ti, zwei Bildschirme) mit „Grafikkarte“, Aufblitzen der Menüs weg.
+**Stand (30.12.2026):** 1.8 ist gebaut und ausgeliefert: neues Icon. 1.7: Monitorlicht ohne Ruckeln (nur simuliert geprüft). 1.6: Regler „Warm“ und Option „Monitorlicht mitregeln“ (DDC/CI über `dxva2`), beides nur mit simulierten Monitoren geprüft. Davor 1.5: kompaktes Fenster (Schalter oben neben den Reitern) plus die Maus-Funktion aus 1.4 (`mouse.h`, Hook in `main.cpp`). 1.3 lief auf dem Ziel-PC (RTX 4070 Ti, zwei Bildschirme) mit „Grafikkarte“, Aufblitzen der Menüs weg.
 
 **Offen**
 - Monitorlicht: Beide Monitore am Ziel-PC machen mit, 1.6 ruckelte stark. Ist 1.7 weich? Bleibt „Warm“ aus OBS-Aufnahmen draußen?
@@ -26,5 +26,6 @@
 - `tests/*.c` sind Ersatz-DLLs für `magnification.dll` in Wine (Wine kennt die Funktionen nicht und stürzt sonst ab).
 
 **Entscheidungen**
+- Icon: Bildschirm, halb hell, halb dunkel, in Orange (das alte war mit P0RT4L zu verwechseln). Gezeichnet von `tests/make_icon.py`: `python3 tests/make_icon.py app.ico`.
 - Funktion wie der bisher benutzte Dimmer, aber Screenshots und Videos bleiben hell.
 - Versionen zweiteilig (1.2, 1.3 …).

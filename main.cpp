@@ -542,7 +542,7 @@ static void paint(Graphics& g) {
             if (opts[i].sub) text(g,opts[i].sub,38,optY(i)+16,w-46,16,11.5f,DIM); }
         if (S.size() == 2) text(g,L"Einmessen",w-84,optY(7)-3,72,24,13,hotId == 110 ? TXT : CYAN,2);
         bool ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
-        text(g,ok ? std::wstring(L"1.7  ·  ") + (!power ? L"aus" : hwOn() ? gamOn() ? L"Monitor + Grafikkarte" : L"Monitor" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
+        text(g,ok ? std::wstring(L"1.8  ·  ") + (!power ? L"aus" : hwOn() ? gamOn() ? L"Monitor + Grafikkarte" : L"Monitor" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
              12,279,w-24,16,11,ok ? DIM : Color(255,255,150,90),2);
         return;
     }
@@ -693,7 +693,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         }
         if (!other[0]) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(HWND_BROADCAST,msgShow,0,0); return 0; }
     }
-    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.7"); SetUnhandledExceptionFilter(onCrash);
+    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.8"); SetUnhandledExceptionFilter(onCrash);
     power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optMouse = rd(L"app",L"mouse",0); optHw = rd(L"app",L"hw",0); warm = std::clamp(rd(L"app",L"warm",0),0,100); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
     ULONG_PTR gt; GdiplusStartupInput gi; GdiplusStartup(&gt,&gi,nullptr);
     icoBig = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);
