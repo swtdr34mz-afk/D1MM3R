@@ -24,7 +24,7 @@ using namespace Gdiplus;
 #endif
 static const wchar_t* APP = L"D1MM3R";
 static const int MINB = 10;
-enum { WM_TRAY = WM_APP+1, WM_DROPZ, WM_HWREADY, ID_TOGGLE = 100, ID_OPEN, ID_EXIT, ID_LEVEL = 200, HK_UP = 1, HK_DOWN, HK_TOGGLE };
+enum { WM_TRAY = WM_APP+1, WM_DROPZ, WM_HWREADY, WM_HWSTEP, ID_TOGGLE = 100, ID_OPEN, ID_EXIT, ID_LEVEL = 200, HK_UP = 1, HK_DOWN, HK_TOGGLE };
 
 struct Screen { std::wstring dev; RECT rc{}; HMONITOR mon = nullptr; bool on = true; int val = 60; HWND ov = nullptr; bool hidden = false;
     WORD base[3][256]{}; bool haveBase = false, noGamma = false; int gam = 100, tint = 0, lowest = 0; ULONGLONG gamT = 0; };
@@ -117,7 +117,7 @@ static void logLine(const std::string& t) {
 #ifdef FAKE_GAMMA
 static WORD fake[3][256]; static bool fakeInit = false; static int fakeSets = 0;
 static BOOL gGet(HDC, void* p) { if (!fakeInit) { for (auto& c : fake) for (int i = 0; i < 256; i++) c[i] = (WORD)(i*257); fakeInit = true; } if (fakeSets == 4) { fakeSets++; for (auto& c : fake) for (int i = 0; i < 256; i++) c[i] = (WORD)(i*257); logLine("TEST: someone reset the table"); } memcpy(p,fake,sizeof fake); return TRUE; }
-static BOOL gSet(HDC, void* p) { fakeInit = true; WORD* w = (WORD*)p; bool no = w[255] < 32700 || w[511] < 32700 || w[767] < 32700; logLine("TEST: set " + std::to_string(w[255]*100/65535) + "/" + std::to_string(w[511]*100/65535) + "/" + std::to_string(w[767]*100/65535) + (no ? " refused" : "")); if (no) return FALSE; fakeSets++; memcpy(fake,p,sizeof fake); return TRUE; }
+static BOOL gSet(HDC, void* p) { fakeInit = true; WORD* w = (WORD*)p; bool no = w[255] < 32700 || w[511] < 32700 || w[767] < 32700; logLine("TEST: " + std::to_string(GetTickCount64()) + " set " + std::to_string(w[255]*100/65535) + "/" + std::to_string(w[511]*100/65535) + "/" + std::to_string(w[767]*100/65535) + (no ? " refused" : "")); if (no) return FALSE; fakeSets++; memcpy(fake,p,sizeof fake); return TRUE; }
 #else
 static BOOL gGet(HDC d, void* p) { return GetDeviceGammaRamp(d,p); }
 static BOOL gSet(HDC d, void* p) { return SetDeviceGammaRamp(d,p); }
@@ -179,12 +179,12 @@ static LONG WINAPI onCrash(EXCEPTION_POINTERS*) { gamOff(); return EXCEPTION_CON
 // Every command takes about 50 ms and some monitors take much longer to answer, so all of it runs in its own thread.
 // The monitor keeps its brightness when D1MM3R is gone: the original value is in the settings file (hw0) for as long as it is changed.
 static std::wstring monId(const std::wstring& dev);
-struct Hw { std::wstring dev, id; HMONITOR mon = nullptr; HANDLE h = nullptr; int mn = 0, b0 = 0, want = -1, now = -1, st = 0, fails = 0; bool proven = false, was = false; ULONGLONG t = 0; };   // st: 0 asking, 1 works, -1 does not
-static std::vector<Hw> hw; static std::vector<HANDLE> hwOld; static SRWLOCK hwLock = SRWLOCK_INIT; static HANDLE hwEv, hwThread; static bool hwStop = false;
+struct Hw { std::wstring dev, id; HMONITOR mon = nullptr; HANDLE h = nullptr; int mn = 0, b0 = 0, want = -1, now = -1, st = 0, fails = 0, ref = 0; bool proven = false, was = false; ULONGLONG t = 0; };   // st: 0 asking, 1 works, -1 does not
+static std::vector<Hw> hw; static std::vector<HANDLE> hwOld; static SRWLOCK hwLock = SRWLOCK_INIT; static HANDLE hwEv, hwThread; static bool hwStop = false; static ULONGLONG hwChg = 0;
 #ifdef FAKE_HW
 static bool hwOpen(Hw& x) { x.h = (HANDLE)(x.dev.back() == L'b' ? 2 : 1); Sleep(150); return true; }
 static bool hwGet(HANDLE h, DWORD& a, DWORD& c, DWORD& b) { Sleep(50); if (h == (HANDLE)2 && _wgetenv(L"HWONE")) return false; a = 0; b = 100; c = rd(L"fake",h == (HANDLE)2 ? L"m2" : L"m1",80); return true; }
-static bool hwSet(HANDLE h, int v) { Sleep(50); wr(L"fake",h == (HANDLE)2 ? L"m2" : L"m1",v); logLine("TEST: monitor " + std::to_string((int)(INT_PTR)h) + " = " + std::to_string(v)); return true; }
+static bool hwSet(HANDLE h, int v) { Sleep(50); wr(L"fake",h == (HANDLE)2 ? L"m2" : L"m1",v); logLine("TEST: " + std::to_string(GetTickCount64()) + " monitor " + std::to_string((int)(INT_PTR)h) + " = " + std::to_string(v)); return true; }
 static void hwClose(HANDLE) {}
 #else
 static bool hwOpen(Hw& x) { DWORD n = 0; if (!GetNumberOfPhysicalMonitorsFromHMONITOR(x.mon,&n) || !n) return false; std::vector<PHYSICAL_MONITOR> p(n); if (!GetPhysicalMonitorsFromHMONITOR(x.mon,n,p.data())) return false; x.h = p[0].hPhysicalMonitor; for (DWORD i = 1; i < n; i++) DestroyPhysicalMonitor(p[i].hPhysicalMonitor); return true; }
@@ -196,33 +196,37 @@ static DWORD WINAPI hwMain(void*) {
     for (;;) {
         AcquireSRWLockExclusive(&hwLock); std::vector<HANDLE> old; old.swap(hwOld); Hw x; int job = 0;
         for (auto& e : hw) if (e.st == 0 && !hwStop) { x = e; job = 1; break; }
-        if (!job) for (auto& e : hw) if (e.st == 1 && e.want >= 0 && e.want != e.now) { x = e; job = 2; break; }
+        // Down: the graphics card has already done it, so wait until the fader rests and then follow in steps too small to see. Up: only the monitor can do it, so go at once.
+        bool later = false; if (!job) for (auto& e : hw) if (e.st == 1 && e.want >= 0 && e.want != e.now) {
+            if (e.want < e.now && !hwStop && GetTickCount64()-hwChg < 250) { later = true; continue; }
+            if (!job || e.t < x.t) { x = e; job = 2; } }      // the one that has waited longest, so both monitors move together
         bool stop = hwStop; ReleaseSRWLockExclusive(&hwLock);
         for (HANDLE h : old) hwClose(h);
-        if (!job) { if (stop) return 0; WaitForSingleObject(hwEv,INFINITE); continue; }
+        if (!job) { if (stop) return 0; WaitForSingleObject(hwEv,later ? 40 : INFINITE); continue; }
         DWORD a = 0, c = 0, b = 0;
         if (job == 1) {
             bool ok = hwOpen(x) && hwGet(x.h,a,c,b) && b > a; int left = rd(x.id.c_str(),L"hw0",-1);
-            if (ok) { x.mn = a; x.now = c; x.b0 = left > (int)a && left <= (int)b ? left : (int)c; ok = x.b0 > x.mn; }
+            if (ok) { x.mn = a; x.now = x.ref = c; x.b0 = left > (int)a && left <= (int)b ? left : (int)c; ok = x.b0 > x.mn; }
             x.st = ok ? 1 : -1; x.was = false; logLine("monitor light: " + std::string(ok ? "works, now " : "not possible, ") + std::to_string(c) + " of " + std::to_string(b) + (left >= 0 ? ", original " + std::to_string(left) : ""));
         } else {
             if (x.now == x.b0 && x.want != x.b0) {      // changed at the monitor's own buttons in the meantime?
                 if (GetTickCount64()-x.t > 2000 && hwGet(x.h,a,c,b) && (int)c > x.mn && (int)c != x.b0) { x.b0 = x.now = c; x.want = -1; }
                 else wr(x.id.c_str(),L"hw0",x.b0);
             }
-            int from = x.now; if (x.want >= 0) {
-                if (hwSet(x.h,x.want)) { x.now = x.want; x.fails = 0; } else if (++x.fails >= 5) { x.st = -1; logLine("monitor light: monitor no longer answers"); }
+            if (x.want >= 0) {
+                int range = x.b0-x.mn, dn = std::max(1,(int)std::lround(range*0.025)), up = std::max(2,(int)std::lround(range*0.05)), to = stop ? x.want : std::clamp(x.want,x.now-dn,x.now+up);
+                if (hwSet(x.h,to)) { x.now = to; x.fails = 0; } else if (++x.fails >= 5) { x.st = -1; logLine("monitor light: monitor no longer answers"); }
                 x.t = GetTickCount64();
-                if (!x.proven && x.st == 1 && !x.fails && std::abs(x.now-from) > 5) {      // some monitors say yes and do nothing
-                    Sleep(150); if (hwGet(x.h,a,c,b) && std::abs((int)c-x.now) > std::abs(x.now-from)/2) { hwSet(x.h,x.b0); x.st = -1; logLine("monitor light: monitor ignores it"); } x.proven = true; }
+                if (!x.proven && !stop && x.st == 1 && !x.fails && std::abs(x.now-x.ref) > 5) {      // some monitors say yes and do nothing
+                    Sleep(150); if (hwGet(x.h,a,c,b) && std::abs((int)c-x.now) > std::abs(x.now-x.ref)/2) { hwSet(x.h,x.b0); x.st = -1; logLine("monitor light: monitor ignores it"); } x.proven = true; }
                 if (x.now == x.b0 || x.st < 0) WritePrivateProfileStringW(x.id.c_str(),L"hw0",nullptr,ini.c_str());
-                Sleep(x.fails ? 120 : 40);
+                if (x.fails) Sleep(120);
             }
         }
         AcquireSRWLockExclusive(&hwLock); bool found = false; int st = 0, b0 = 0;
         for (auto& e : hw) if (e.mon == x.mon && e.dev == x.dev && (job == 1 || e.h == x.h)) { found = true; st = e.st; b0 = e.b0; int w = e.want; e = x; e.want = w; }
         if (!found && x.h && job == 1) hwOld.push_back(x.h);
-        ReleaseSRWLockExclusive(&hwLock);
+        ReleaseSRWLockExclusive(&hwLock); if (found && job == 2 && hMain && !stop) PostMessageW(hMain,WM_HWSTEP,0,0);
         if (found && (job == 1 || st != x.st || b0 != x.b0) && hMain) PostMessageW(hMain,WM_HWREADY,0,0);
     }
 }
@@ -245,13 +249,20 @@ static void hwQuit() {
 }
 
 static int wanted(const Screen& s) { return power && s.on ? s.val : 100; }
-// What the picture still has to do after the monitor has done its part. The monitor covers 100 to 50 %:
+// What the picture still has to do on top of what the monitor has done so far. The monitor covers 100 to 50 %:
 // half the picture value is about a fifth of the light, and that is roughly how far a monitor goes down.
-static int soft(const Screen& s) { int v = wanted(s); return !hwOk(s) ? v : v >= 50 ? 100 : v*2; }
+// Uses the place where the monitor is right now, so the sum stays the same while the monitor is still on its way.
+static int soft(const Screen& s) {
+    int v = wanted(s); Hw x; x.st = -1; AcquireSRWLockShared(&hwLock); for (auto& e : hw) if (e.dev == s.dev) x = e; ReleaseSRWLockShared(&hwLock);
+    if (x.st == 0 && x.was && optHw) return v >= 50 ? 100 : v*2;
+    if (x.st != 1 || (!optHw && x.now == x.b0)) return v;
+    if (optHw && x.now == x.want) return v >= 50 ? 100 : v*2;
+    double light = 0.22+0.78*(x.now-x.mn)/(x.b0-x.mn); return std::clamp((int)std::lround(100*std::pow(std::pow(v/100.0,2.2)/light,1/2.2)),1,100);
+}
 static void hwUpdate() {
     AcquireSRWLockExclusive(&hwLock);
     for (auto& e : hw) for (auto& s : S) if (s.dev == e.dev && e.st == 1) {
-        double l = std::pow((optHw ? wanted(s) : 100)/100.0,2.2), k = std::clamp((l-0.22)/(1-0.22),0.0,1.0); e.want = e.mn+(int)std::lround(k*(e.b0-e.mn)); }
+        double l = std::pow((optHw ? wanted(s) : 100)/100.0,2.2), k = std::clamp((l-0.22)/(1-0.22),0.0,1.0); int n = e.mn+(int)std::lround(k*(e.b0-e.mn)); if (n != e.want) { e.want = n; hwChg = GetTickCount64(); } }
     ReleaseSRWLockExclusive(&hwLock); if (hwEv) SetEvent(hwEv);
 }
 static void fxUpdate() {
@@ -531,7 +542,7 @@ static void paint(Graphics& g) {
             if (opts[i].sub) text(g,opts[i].sub,38,optY(i)+16,w-46,16,11.5f,DIM); }
         if (S.size() == 2) text(g,L"Einmessen",w-84,optY(7)-3,72,24,13,hotId == 110 ? TXT : CYAN,2);
         bool ok = true; for (auto& s : S) if (IsWindowVisible(s.ov)) { DWORD a = 0; if (!GetWindowDisplayAffinity(s.ov,&a) || a != WDA_EXCLUDEFROMCAPTURE) ok = false; }
-        text(g,ok ? std::wstring(L"1.6  ·  ") + (!power ? L"aus" : hwOn() ? gamOn() ? L"Monitor + Grafikkarte" : L"Monitor" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
+        text(g,ok ? std::wstring(L"1.7  ·  ") + (!power ? L"aus" : hwOn() ? gamOn() ? L"Monitor + Grafikkarte" : L"Monitor" : gamOn() ? L"Grafikkarte" : fxOn() ? L"Windows" : L"Scheibe") : std::wstring(L"Screenshots werden dunkel: Windows zu alt"),
              12,279,w-24,16,11,ok ? DIM : Color(255,255,150,90),2);
         return;
     }
@@ -647,6 +658,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (id > ID_LEVEL && id <= ID_LEVEL+100) { power = true; setVal(S.size() > 1 ? -1 : 0,id-ID_LEVEL); } return 0; }
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) { commit(); PostMessageW(h,WM_DROPZ,0,0); } else PostMessageW(h,WM_DROPZ,1,0); return 0;
     case WM_HWREADY: applyAll(); return 0;
+    case WM_HWSTEP: { MSG q; while (PeekMessageW(&q,h,WM_HWSTEP,WM_HWSTEP,PM_REMOVE)) {} fxUpdate(); for (auto& s : S) applyOne(s); return 0; }
     case WM_DROPZ:
         if (w) raise();
         else if (optBright && GetForegroundWindow() != h) { HWND f = GetForegroundWindow();
@@ -681,7 +693,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
         }
         if (!other[0]) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(HWND_BROADCAST,msgShow,0,0); return 0; }
     }
-    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.6"); SetUnhandledExceptionFilter(onCrash);
+    wchar_t ap[MAX_PATH]; SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ap); std::wstring dir = std::wstring(ap)+L"\\D1MM3R"; CreateDirectoryW(dir.c_str(),nullptr); ini = dir+L"\\settings.ini"; dirPath = dir; DeleteFileW((dir+L"\\log.txt").c_str()); logLine("D1MM3R 1.7"); SetUnhandledExceptionFilter(onCrash);
     power = rd(L"app",L"power",1); optTray = rd(L"app",L"tray",0); optBright = rd(L"app",L"bright",1); optCloseTray = rd(L"app",L"closetray",0); optTaskbar = rd(L"app",L"taskbar",1); optKeys = rd(L"app",L"keys",0); optSmooth = rd(L"app",L"smooth",1); optMouse = rd(L"app",L"mouse",0); optHw = rd(L"app",L"hw",0); warm = std::clamp(rd(L"app",L"warm",0),0,100); optAuto = autoGet(); if (optAuto) autoSet(true);   // the start entry follows the file
     ULONG_PTR gt; GdiplusStartupInput gi; GdiplusStartup(&gt,&gi,nullptr);
     icoBig = (HICON)LoadImageW(inst,MAKEINTRESOURCEW(1),IMAGE_ICON,GetSystemMetrics(SM_CXICON),GetSystemMetrics(SM_CYICON),0);

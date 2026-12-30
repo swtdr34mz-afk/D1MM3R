@@ -1,5 +1,9 @@
 # Changes
 
+## 1.7
+- Monitor light no longer stutters: the graphics card dims at once and the monitor follows in small steps while the picture gets brighter by the same amount
+- Both monitors move at the same time
+
 ## 1.6
 - Warm light: a slider that takes the blue out of the picture, stays out of screenshots and recordings
 - New option "Monitorlicht mitregeln": turns down the light in the monitor itself (DDC/CI), so black gets really darker. The original brightness comes back when switched off, on exit and after a crash
